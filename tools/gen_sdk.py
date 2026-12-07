@@ -4,7 +4,7 @@
 
 把原先散落的 map_symbols / map_index / gen_api / coverage / gap / gen_bind /
 gen_header 七个脚本合并为一个带子命令的 CLI，共享同一套核心（map 解析、签名
-切分、rva_to_symbol 解析）。gen_proxy_exports.py 用途独立（DLL 转发导出），不在此列。
+切分、rva_to_symbol 解析）。
 
 数据流：
     .map（编译器产物，签名权威，旧版 RVA）

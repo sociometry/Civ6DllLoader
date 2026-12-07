@@ -90,15 +90,10 @@ tools/*
 !tools/rva_to_symbol.exe
 !tools/gen_sdk.py
 !tools/export_materials.py
-!tools/match_offline.py
 !tools/README.md
 !tools/GameCore.symdb.json
 !tools/CivilizationVI.symdb.json
 !tools/CivilizationVI_DX12.symdb.json
-# 上一版映像的快照：仅供跨版本比对/回归定位，不参与构建。
-# 命名带 _OldVersion 是为了和构建输入（不带后缀的三份）区分开。
-!tools/CivilizationVI.symdb_OldVersion.json
-!tools/CivilizationVI_DX12.symdb_OldVersion.json
 # rva_to_symbol 工程：放行源码 + 重建所需的构建脚本与内嵌数据；
 # target/（cargo 编译产物，含依赖缓存）沿用全局忽略，不入版本管理。
 !tools/rva_to_symbol/

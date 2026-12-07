@@ -1,8 +1,8 @@
 # tools/ 工具说明
 
 > 本目录每个持久化工具的用途与用法。**新增或修改持久化工具，必须同步更新本文档**
-> （AGENTS.md §四硬性约定）。gitignore 的本地脚本（gen_proxy_exports）
-> 与素材目录 materials/ 也在此登记，免得「完全不知道哪个工具干什么」。
+> （AGENTS.md §四硬性约定）。素材目录 materials/ 也在此登记，
+> 免得「完全不知道哪个工具干什么」。
 
 ## 产线总览
 
@@ -56,15 +56,13 @@ IDB ──export_materials.py──> 素材 ──gen_symdb_json.py(+PE)──> 
 | `gen_matched.py` | 匹配结果 → data/matched.*.z（rva_to_symbol 内嵌） | 跟踪 |
 | `rva_to_symbol/` + `rva_to_symbol.exe` | RVA↔符号互查（Rust，内嵌符号表） | 跟踪 |
 | `gen_sdk.py` | .map 签名 + symdb 覆盖度 → SDK 绑定 | 跟踪 |
-| `gen_proxy_exports.py` | 冒充 DLL 的转发导出 .cpp | 跟踪 |
 
-### 二进制与派生文件（不入库）
+### 二进制与派生文件
 
-| 文件 | 说明 |
-| --- | --- |
-| `buildcalc_new.exe` | 由 `buildcalc.cpp` + `matchmode.cpp` 现编 |
-| `*.symdb.json` | 素材产物，export_materials + gen_symdb_json 生成 |
-| `materials/`、`materials_old/` | IDA 导出素材（新 / 旧两套） |
+| 文件 | 说明 | 版本管理 |
+| --- | --- | --- |
+| `buildcalc.exe` | 由 `buildcalc.cpp`（含 `matchmode.cpp`）现编 | 跟踪 |
+| `materials/`、`materials_old/` | IDA 导出素材（新 / 旧两套） | 不入库 |
 
 
 ### match 子命令：已验证的结论与死路（避免重复试）
@@ -140,7 +138,7 @@ IDA 内运行 tools/export_materials.py   # 默认导出到 tools/materials/
 这是**不依赖符号名**的准确性度量——符号名本身也是由类似的迁移逻辑生成的，不能当标准答案。
 
     # 先跑正向拿 dump
-    tools/buildcalc_new.exe match tools/materials_old/images/GameCore_old.dll <新DLL> \
+    tools/buildcalc.exe match tools/materials_old/images/GameCore_old.dll <新DLL> \
         DllLoaderRuntime/Civ6DllLoader.symdb.bin.xp 5 --dump _tmp/map_gc.tsv
     # 再跑往返比对（首次会构建反向容器，约 3 分钟；之后复用）
     python tools/roundtrip.py --forward _tmp/map_gc.tsv --module gamecore
@@ -488,14 +486,6 @@ python tools/gen_sdk.py bind --class "GameEffects::ModifierSystem" --out bind.js
 ```
 `--map`/`--idx` 为各子命令可选参数。map 是旧版产物，RVA 须经 rva_to_symbol 矫正后才能写进代码。
 
-## 五、跨版本迁移
-
-### gen_proxy_exports.py（gitignore）
-为 Civ6DllLoader 冒充的 Windows DLL 生成转发导出 `.cpp`：自解析 PE 导出表、**强制复刻真 DLL 序号**，输出 `/EXPORT` 链接指令。
-```bash
-python tools/gen_proxy_exports.py C:\Windows\System32\winmm.dll -o DllLoaderRuntime\ProxyExports.cpp
-```
-
 ## 辅助
 
 ### demumble.exe
@@ -506,4 +496,3 @@ mangled 名 → demangled（gen_symdb_json / gen_sdk 等调用）。
 | 文件 | 说明 |
 | --- | --- |
 | `CivilizationVI.symdb.json` / `CivilizationVI_DX12.symdb.json` / `GameCore.symdb.json` | 当前版本符号库，构建输入 |
-| `*_OldVersion.json` | 旧版快照，仅供跨版本比对/回归定位，**不参与构建** |
