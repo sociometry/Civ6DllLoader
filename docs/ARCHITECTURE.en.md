@@ -30,8 +30,8 @@ The vast majority of DLL mods in the community rely on the officially provided r
 **Core advantages of Civ6DllLoader**:
 1. **Breaking out of the GameCore limits (whole-domain extension)**: entering the process through an EXE import table proxy (`winmm.dll`) frees plugin capability from the GameCore scope, making it possible to intercept the main program EXE, inject into the front-end UI, and keep a resident monitor;
 2. **Fully taking over the load logic, eliminating LoadOrder contention**: intercepts `GameCore::LoadDLL` inside the EXE, redirects the ruleset slot back to the official vanilla DLL, and takes over the plugin scan and load pipeline at the same time. Multiple conforming independent DLL plugins can be loaded in parallel and coexist safely, eliminating contention for the ruleset `LoadOrder` between mods;
-3. **Comprehensive cross-version function auto-matching (strong resistance to updates)**: built-in cross-version auto-correction mechanism (`PdataMatch`) based on the PE exception unwind table (`.pdata`), combined with sliding-window anchor chains, linear interpolation/extrapolation, normalized function header hashing, and vtable back-inference, which can effectively cope with future game version updates and greatly reduces the maintenance and adaptation cost of Mod symbols going stale after a game update.
-   > The match ratio has **no built-in statistics**: `PdataMatch` only emits a per-entry `matched %zu` count log,
+3. **Comprehensive cross-version function auto-matching (strong resistance to updates)**: built-in cross-version auto-correction mechanism (`SymbolMatch`) based on the PE exception unwind table (`.pdata`), combined with sliding-window anchor chains, monotone key pairing, normalized function header hashing, and vtable back-inference, which can effectively cope with future game version updates and greatly reduces the maintenance and adaptation cost of Mod symbols going stale after a game update.
+   > The match ratio has **no built-in statistics**: `SymbolMatch` only emits a per-entry `matched %zu` count log,
    > and `GetMatchRatio` returns a real match ratio only for CrossVersion. When an assessment is needed, rely on the on-machine logs
    > and do not quote any percentage from this document (§7.3).
 
@@ -77,7 +77,7 @@ Key file index (the entry point for reading the code):
 | `DllLoaderRuntime/RuntimeEntry.cpp` | DllMain, dormancy detection, one-shot startup thread |
 | `DllLoaderRuntime/UiInject.cpp` | Main menu UI injection (LoadUI detour + LuaContext) |
 | `DllLoaderRuntime/ImageAddress.cpp` | PE image registration and RVA conversion |
-| `DllLoaderRuntime/PdataMatch.cpp` | sidecar parsing + pdata matching + RVA correction |
+| `DllLoaderRuntime/SymbolMatch.cpp` | sidecar parsing + pdata matching + RVA correction |
 | `DllLoaderRuntime/PatchRegistry.cpp` | Patch ledger (stores original bytes by address); **the Loader does not roll back automatically**, see §5.8 |
 | `DllLoaderRuntime/PluginInFlight.*` | In-flight registration and draining of plugin callbacks (**isolated by load generation**, see §6.1) |
 | `DllLoaderRuntime/Civ6MessageBus.*` | Inter-plugin messages; the bus's global instance and the plugin ABI forwarding layer live here too |
@@ -85,7 +85,7 @@ Key file index (the entry point for reading the code):
 | `DllLoaderRuntime/PluginTableAccess.h` | Read-only facade of the plugin table (for ScriptBridge / HookLoaderApi queries, without exposing the table itself) |
 | `common/ModScan.cpp` / `common/EnabledMods.*` | Plugin scanning and "enabled Mod" filtering (**applies to plugins only**; the candidates for installing/self-updating the loader do not consult the enabled set) |
 | `DllLoader/ShellBootstrap.cpp` | Shell-side re-installation (first install; the runtime self-update lives in `LoaderUpdate.cpp`) |
-| `tools/symdb.py` | Symbol DB pipeline (the only entry point, including AOB generation/verification) |
+| `tools/container.py` | Symbol DB pipeline (the only entry point, including AOB generation/verification) |
 
 > Suggested source reading order: `HookLoaderApi.cpp` (see who owns each of the 80 pointers in the ABI table) → `PluginRegistry.cpp` (lifecycle)
 > → `HookEngine.cpp` (hooking) → `ScriptBridge.cpp` (script surface). For each module's ownership state and facades, read the top
@@ -218,29 +218,40 @@ The plugin-side enabled-set filtering mechanism (`FilterByEnabledMods` + `Enable
 ### 1.4 One-Shot Startup Thread (Stage A)
 
 After `RuntimeEntry.cpp`'s DllMain passes dormancy detection, it creates a **one-shot** thread (`WorkerMain`), with 7 steps as follows.
-**The numbering corresponds one-to-one with the comments in `WorkerMain`** (the code writes `1) / 1.2) / 1.5) / 2) / 2.5) / 3) / 4)` —
-the ones with decimals are steps inserted later, so the sequence is not contiguous; this is a trace of the historical order, not a typo):
+**This section is numbered by actual execution order**; the comments in `WorkerMain` still carry
+historical decimal numbers (`1.0) / 1.2) / 2.5)`); the order matches, this section wins:
 
-**1)** `LoaderCore::InitEarly()`: `Logger::Init` + `VerifyHookApiTableProtection` (the HookAPI table must reside in read-only pages)
-   + `PdataMatch::Init` (load the sidecar) + **create a profile for the current exe variant** + `Runtime::InitMinHook`.
-   This profiling step (the branches of `IdentifyExecutable()` in `RuntimeEntry.cpp`) is easy to miss: a successful `PdataMatch::Init`
+**1)** `Logger::Init` (logging first). It used to be buried inside `InitEarly`, but the next two steps
+   both write logs, so it is hoisted out; `InitEarly` still calls Init again (append mode, one extra line).
+**2)** `LegacyProxyMigration::MigrateIfLegacyProxy`: when still installed as `version.dll`, rename itself
+   to `winmm.dll`. Must precede the self-update — `LoaderUpdate` only recognises `winmm.dll`.
+**3)** `LoaderUpdate::CheckAndApplyUpdate()`: runs **before** the symbol DB is loaded, so the user is not told about a newer runtime only after a 20–40 s match has already finished.
+**4)** `LoaderCore::InitEarly()`: `VerifyHookApiTableProtection` (the HookAPI table must live in read-only pages)
+   + `SymbolMatch::Init` (load the sidecar) + **create a profile for the current exe variant** + `Runtime::InitMinHook`.
+   This profiling step (the branches of `IdentifyExecutable()` in `RuntimeEntry.cpp`) is easy to miss: a successful `SymbolMatch::Init`
    only makes the sidecar available; you still have to build an exe symbol table for **whether the current process is actually DX11 or DX12**, so that plugins can perform
    cross-version correction against the old exe RVA. A missing module or a failed profile build is always fail-closed: `ResolveByRva`/`ResolveByName`
    for that image return `nullptr` and **do not fall back to the original RVA** (the original RVA is simply wrong after an update), so both cases leave a prominent log line.
    The fail-closed rule applies to the **plugin-side entry** (`ResolveByRvaImpl`); callers that genuinely need a raw RVA already expressed in the new
    image's coordinates use `ResolveByRvaEx(kSectionImage)`, and loader-internal resolutions based on a confirmed version anchor go through their own
    `*Core` paths, which are unaffected;
-**1.2)** `hks::InitHavokScript()` + `Localization::InitScript()`: the two **process-level static imports** are resolved once
+> **Match splash** (`MatchSplash`): when `BuildNewTable` actually starts the cross-version pipeline
+> (disk cache miss) it shows a topmost window with a bilingual notice — "detected a game update,
+> matching functions across versions, please do not close the game". The window drops `WS_SYSMENU`
+> (no close button) and swallows `WM_CLOSE` / `Alt+F4` / `SC_CLOSE`; a RAII guard in `BuildNewTable`
+> closes it on every return path. A cache hit shows nothing. Why: this pass takes 20–40 s (leaf-AOB
+> alone is 20 s) and the game looks frozen; killing it wastes the match and the cache.
+
+**5)** `hks::InitHavokScript()` + `Localization::InitScript()`: the two **process-level static imports** are resolved once
    (a miss only degrades their respective APIs and does not affect plugin loading; why this stage, see §1.5);
-**1.5)** `UiInject::ExtractResources()`: release the embedded FrontEnd UI resources into the `<exe directory>\Civ6DllLoader\` subdirectory;
-**2)** `LoaderHooks::InstallAll()`: exe-domain hooks. **Both are mandatory**: if either `LoadDLL` or `UnloadDLL`
+**6)** `UiInject::ExtractResources()`: release the embedded FrontEnd UI resources into the `<exe directory>\Civ6DllLoader\` subdirectory;
+**7)** `LoaderHooks::InstallAll()`: exe-domain hooks. **Both are mandatory**: if either `LoadDLL` or `UnloadDLL`
    fails validation, all hooks created in this run are rolled back. `UnloadDLL` is mandatory because the release timing of plugin modules hangs on it
    (§2.4) — with only the load hook installed, GameCore plugins would never reach their release point.
    Only after both `MH_CreateHook` calls succeed and the engine module slot address is available is a single
    `MH_QueueEnableHook ×2 + MH_ApplyQueued` used to enable them simultaneously: avoiding a window where "only the load hook is in effect".
-**2.5)** `UiInject::Install()`: main menu UI injection hook, silently degrading on failure;
-**3)** `LoaderUpdate::CheckAndApplyUpdate()`: runtime-level self-update check (the second line of defense besides the thin shell);
-**4)** `LoaderCore::LoadPluginsOf(PluginCategory::Global)`: scan and load **Global plugins**.
+**8)** `UiInject::Install()`: main menu UI injection hook, silently degrading on failure;
+**9)** `LoaderCore::LoadPluginsOf(PluginCategory::Global)`: scan and load **Global plugins**.
 
 This thread **is not resident**: no event loop, no reconcile (see §3.3). Everything afterwards is driven by detours on the game thread.
 
@@ -783,7 +794,7 @@ It lets plugin-side C++ traverse hash tables directly, without borrowing a round
 - Messaging: `BroadcastMessage` / `RegisterMessageHandler` / `SendMessageTo` (§6.2);
 - `Log`, image metadata `IsImageLoaded` / `GetImageInfo`;
 - Symbol DB state: `GetSymbolDbState` / `GetSymbolDbMatchRatio` — the argument is an `image` scalar, there is no cross-module
-  pointer to dereference, so they **do not pass the domain gate and do not take the plugin lock**, they only read `PdataMatch`'s own snapshot (§7.3).
+  pointer to dereference, so they **do not pass the domain gate and do not take the plugin lock**, they only read `SymbolMatch`'s own snapshot (§7.3).
 - Localization: `LocalizationLookup` / `LocStringBytes` / `LocCreate` / `LocDestroy` / `LocLookup` /
   `LocPushArgument` / `LocToUtf8` — they go through the exports of the separate module `Localization_FinalRelease.dll`;
 - Developer switch query: `IsDebugLogEnabled` — purely reads the cached value of `config.ini`, does not pass the domain gate and does not take the plugin lock.
@@ -1163,15 +1174,18 @@ duplicate; callback idempotency is the plugin's own responsibility.
 
 **Why hook `LuaExposureLibrary::Register`**:
 
-- it is one of the very few functions **every thread passes through**: `LuaScriptSystem::RegisterThreadLibraries`
-  (the UI / ForgeUI context chain) and `GameCore::ScriptSystem::CreateLuaThread` (the GamePlay chain)
-  both call it directly, so both chains are covered rather than only the UI;
-- it is only 5 instructions (`48 8B 0D …` reads the singleton → `E9` tail-jumps to `CCallWithErrorHandling`), and its incoming argument
-  is exactly that thread's `lua_State*`;
-- address resolution: `HookInfoExe` dual version (DX11 RVA `0x974CC0` / DX12 RVA `0x982AE0`; both versions' function size is
-  `0x1A`), with AOB fallback taking the 3rd hit among the same batch of targets (the order is the same in both versions).
+- it is a function **every thread passes through**: `GameCore::ScriptSystem::CreateLuaThread` (the GamePlay chain)
+  and `AppLuaScriptSystem::RegisterThreadLibraries` (the UI / ForgeUI context chain) both call it directly,
+  so both chains are covered rather than only the UI;
+- the signature is `AppLuaDBLibrary::Register(lua_State* mainState, lua_State* threadL)`: **the second argument is
+  that thread's state**, the first is the main VM shared by all threads. Each thread keeps its own environment
+  table, so plugin globals must go onto `threadL`; the detour therefore takes only the second argument and
+  explicitly ignores the first;
+- address resolution: `HookInfoExe` dual version (DX11 RVA `0x2A11E0` / DX12 RVA `0x2A29A0`), with **the same
+  17-byte AOB hitting exactly once in each version** (`aobgen.py check --cross` reports displacement +0x17C0).
+  The AOB is unique by itself, so no multi-hit disambiguation is needed.
 
-**Two pitfalls already hit (conclusions on record)**:
+**Candidates already ruled out (conclusions on record)**:
 
 - hooking `AppLuaLocaleLibrary::pRegister` does not work: `ExposeLibraryToThread`'s trampoline first calls
   `hksi_lua_getglobal(L, "Locale")`, and **only when the result is nil** does it `lua_call` into `pRegister`.
@@ -1280,7 +1294,7 @@ arguments **pushed on the spot** by the plugin's `pushFn` (the loader is the one
 
 `ApiStack` = `{ top, base, alloc_top, bottom }` (8B each), with `top` at `+0x00`.
 
-> Before changing the Lua-related offsets in `HavokScript.cpp` / `PdataMatch`, verify against the tables above. Any game version change requires re-verification.
+> Before changing the Lua-related offsets in `HavokScript.cpp` / `SymbolMatch`, verify against the tables above. Any game version change requires re-verification.
 
 ---
 
@@ -1370,7 +1384,7 @@ Artifact: `DllLoaderRuntime/Civ6DllLoader.symdb.bin.xp` (~3.9 MB, three modules:
 compiled via `Sidecar.rc` into **RCDATA 102** and embedded into the runtime. Load order: first look for the side-load file in the same directory,
 `Civ6DllLoader.symdb.bin` (hot replacement during development), then fall back to the resource.
 
-Two layers of wrapping (details and invariants are in the document at the top of `tools/symdb.py`):
+Two layers of wrapping (details and invariants are in the document at the top of `tools/container.py`):
 
 - **container `C6SD` (only v1, no v2/v3/v4 branches)**: 32B header + `ModuleDesc[]` (64B per entry, carrying imageId/baseSizeOfImage/baseTimeDateStamp
   and the offsets of each block) + 5 data blocks per module (pdata / symbol table / vtable slots / name heap / AOB), all 8B aligned;
@@ -1380,9 +1394,9 @@ Two layers of wrapping (details and invariants are in the document at the top of
   envelope `originalSize` in a reasonable ratio to the compressed stream length, 512MB hard cap — a malformed sidecar never triggers a large allocation,
   and `Init` additionally has a `try/catch` fallback.
 
-### 7.3 PdataMatch (cross-version RVA correction)
+### 7.3 SymbolMatch (cross-version RVA correction)
 
-After a game update GameCore's RVAs change, while the symbol DB stores **old RVAs** (matching the old pdata signature). `PdataMatch` is responsible for correcting
+After a game update GameCore's RVAs change, while the symbol DB stores **old RVAs** (matching the old pdata signature). `SymbolMatch` is responsible for correcting
 `old_rva` to the `new_rva` in the current image:
 
 - `Init(runtimeModule)`: read the sidecar (file → resource) → unwrap the envelope → build a context per module. The whole thing has a `try/catch` fallback:
@@ -1394,10 +1408,18 @@ After a game update GameCore's RVAs change, while the symbol DB stores **old RVA
      - if the timestamps differ, but all entries of the whole table agree item by item on `(begin_rva, size, unwind_hash)` (pure binary recompile), also take the identity mapping;
   2. **cross-version heuristic matching pipeline**:
      - **disk cache**: try to load the cache file by `(new table fingerprint, sidecar fingerprint)` (`LoadCache`/`SaveCache`), and take effect directly after a sampling validation passes;
-     - **anchor extraction and interpolation**: search for stable anchors via window hashing, extract a monotonic anchor chain via the longest increasing subsequence (LIS), interpolate linearly between anchors,
-       and extrapolate outward at both ends;
-     - **prologue and AOB validation completion**: compute the new function prologue hash and compare it with `normHeadHash` to drop mismatches; then perform head-hash local recovery and function-body AOB recovery,
-       finally merging the leaf-function AOB and vtable-slot back-inference results (into `leafMap`).
+     - **anchor extraction and interval subdivision**: search for stable anchors via window hashing, extract a monotonic chain via the longest increasing subsequence (LIS); the anchors and the interval bounds only *partition* the pairing space, they are not evidence themselves;
+     - **content evidence, strongest first** (each step only takes slots that are still free, and only a unique candidate is accepted):
+       string lookup (strong) -> call-graph propagation (depth 3: whatever the host's N-th call/lea points at in the new image) -> vice check (revoke any mapping with `conf >= 2` whose call relations do not hold)
+       -> head-hash whole-table recovery -> function-body AOB whole-table recovery -> caller-side recovery.
+       A unique string intersection must **not** be vetoed by AOB: AOB masks leave jump tables and data references as wildcards, so false negatives are common; AOB is only used to narrow *multiple* candidates and in the majority-vote fallback;
+     - **intra-interval monotonic pairing (positional interpolation)**: fills only the slots that are still free at this point, and a candidate must also match the old function's **call-count** (template siblings are byte-indistinguishable but differ in how often they are called).
+       **Its position matters**: it must come after the content evidence (otherwise guessed entries occupy slots and block every later stage), yet before the leaf-AOB and vtable stages (vtable location relies on already-mapped pdata slots as anchors; moving it to the end drops vtable location from 4,652 to 2,830 and loses 3,700+ leaf mappings);
+     - **second round (after leaf AOB)**: leaf-AOB single pass -> call-graph propagation (depth 2) -> string top-up (slots claimed in between can collapse a previously ambiguous intersection to a single candidate) -> call-graph propagation (depth 2) -> segment monotone pairing -> **callee-set arbitration** (when AOB yields multiple candidates, pick the one whose recorded callees appear in the target body; no intersection or two-or-more intersections => give up) -> vtable location and slot backfill.
+     - **vtable constraints**: single-slot location only accepts `conf <= 2` (a positional guess as an anchor finds a sibling class's vtable and rewrites the whole table as another class); every slotted backfill is byte-verified against the container fingerprint first.
+     - **uniqueness reconciliation**: one new function may be claimed by exactly one old function. Resolve by conf, then by callee set; if undecidable, release all of them (fail-closed). `leafMap` is then deduplicated against `mapping`, since both can point at the same function. Every stage writes whenever it can locate, so without this pass two old functions end up writing to the same new function.
+     - **ceiling of callee-set arbitration**: it can only tell apart candidates whose callees differ. Twin siblings (template instances, duplicated getters) also have sibling callees in one-to-one correspondence, so translating both call sets into one coordinate system still ties — all 8 contradictions reported by `roundtrip.py` tie 8/8, and 70.5% of reverse lookups come out empty. Use it only as a scoring tie-break among AOB candidates; it is not an independent criterion.
+     - **content-over-position reconciliation**: when one old RVA ends up both positionally interpolated and present in `leafMap` with a verified address, `leafMap` wins (interpolation cannot see `leafMap`; without this pass the pipeline "found the content evidence but still emitted the guess").
   
   *Supplementary note on the DRM-stripped view*: the `SizeOfImage` used in the build decisions above is all normalized by `NormalizedSizeOfImage`
   (strip the consecutive trailing `.bind` sections backwards from the last section, then recompute with section alignment). The original EXE carries a `.bind` section, and its raw `SizeOfImage`
@@ -1430,7 +1452,7 @@ After a game update GameCore's RVAs change, while the symbol DB stores **old RVA
   `ResolveByName` / `ResolveByPattern` (AOB text, with `index` taking the N-th hit in ascending order within the section) / `ResolveByVTable`;
 - **symbol DB state query** (does not pass the domain gate, does not take the plugin lock): `GetSymbolDbState(image)` /
   `GetSymbolDbMatchRatio(image)` — the parameter is the `image` scalar, with no cross-module pointers, so it only needs to read
-  `PdataMatch`'s own snapshot;
+  `SymbolMatch`'s own snapshot;
 - **section-relative RVA (`ResolveByRvaEx` + non-`kSectionImage`)**: the section coordinates found must pass three
   checks before they may be converted to an address — zero-length rejection (same convention as `ResolveByRva`), `rva < sectionSize`,
   `span <= sectionSize - rva` (subtraction comparison, avoiding underflow of `sectionSize - rva`), and finally the addition overflow of
@@ -1438,12 +1460,35 @@ After a game update GameCore's RVAs change, while the symbol DB stores **old RVA
   the section range check: an address beyond the section end is still inside the image and would silently resolve to a valid pointer;
 - **Loader internal** (not through the plugin ABI, and not taking the plugin lock): `LoaderCore::ResolveExeTarget(HookInfoExe)` and
   `ResolveDataByAobCore(image, aob, index)`;
-- **exe domain dual versions**: `HookInfoExe` = each variant (DX11/DX12) gets one set of "RVA + unique AOB", and at runtime one set is selected according to the current exe:
-  RVA first (corrected via pdata), AOB as fallback/validation. Examples: `kExeLoadDLL` / `kExeUnloadDLL` /
-  `kExeGetRuleSet` (with `index` to disambiguate sibling functions with identical code);
+- **exe domain dual versions**: `HookInfoExe` = each variant (DX11/DX12) gets one RVA, and at
+  runtime the matching one is selected; that RVA is corrected through pdata matching and confirmed
+  with function-body bytes (**no AOB for functions**);
+- **all disambiguation lives in the matching stage** (head hash / function-body AOB / call
+  relations / strings / callers / call-graph propagation). Plugins only state how to *find* the
+  target — RVA, symbol name, or vtable slot; there is no plugin-side AOB fallback chain any more.
+  (`ResolveDataByAob` remains for **data** slots.)
+- **Prologue head-hash global recovery**: at the end of `AlignTables`, still-unmatched old entries are matched by their sidecar `normHeadHash` (`min(SizeOfProlog,32)` normalized hash) against the **whole new table**. This is position-independent, so a global reshuffle does not hurt it; only a unique, unclaimed candidate is accepted. Measured (DX11): 72.2% of functions without a unique byte prefix do have a prolog hash (23,554 / 32,621); the remaining 27.8% are prolog-less thunks that only call relations can place.
+- **Weak-evidence cleanup before content recovery**: anchor matching covers only ~31%; the rest is
+  filled by positional inference, which is a guess. Those guesses occupy slots on the new side, and every
+  later recovery stage requires an unclaimed slot - a wrong guess starves the right function. So a
+  VerifyVices pass runs right after the positional stages and before any content recovery.
+- **Reverse call-relation recovery** (RecoverByCallers): forward vices can only verify already-mapped
+  entries (who do I call); reversing them gives who calls me, which can ADD mappings. Clones usually
+  have identical downstream but different upstream callers. Measured (DX11, 1,603 unmatched >=64B):
+  forward depth-1 separates 255, forward depth-2/3 adds 0, reverse depth-1 adds 238.
+- **String-reference scanning needs a real instruction decoder**: matching byte patterns
+  (REX.W + 8D/8B + ModRM) misses SSE constant loads (0F 28 05 movaps, 66 0F 6F 05 movdqa), producing a
+  false only-one-function-references-it. Fixed with HDE; precision 99.92% -> 100%.
+- **Call enumeration must decode instruction by instruction, same convention both sides**: the container builder (`buildcalc vices`) decodes with HDE and counts only real `call` instructions, 1-based; the runtime's propagation and vice check once scanned raw bytes for `0xE8`. When a `lea`'s disp32 happens to be `E8` that scan counts a phantom call and every later index shifts — host `0x330D90`'s `lea r8, "%s\r\n"` contains exactly such a byte, which pushed old `operator<<` onto the adjacent `operator>>`. Both sides now decode with hde64. Keep whole-image copies such as `ImageOf(B)` outside lambdas too, or each enumeration re-copies tens of MB.
+- **The AOB seed extension needs +8 on both pointers**: the seed starts at hit position `p`, so the extension must compare `img + p + 8` against `body + seedStart + 8`. The old code omitted `+8` on the image side, comparing the seed's first bytes with body's 9th byte — any must-match run longer than 8 bytes failed outright and those entries were reported as "no hit". Fixing it moved `leaf-AOB recovered` from 159 to 974 (DX11 leaves 70.80% -> 80.47%).
+- **mapped-byte confirmation (CorrectRva's fail-closed gate)**: after \`CorrectRvaInTables\` hits a
+  pdata mapping, if the sidecar holds that function's body AOB fingerprint (\`min(len,64)\` bytes +
+  mask) it compares byte by byte at the candidate address (mask=0xFF must match). A mismatch
+  returns 0 — better to fail than hand out an address inferred from ordering. Entries without a
+  fingerprint pass through (old behaviour). Only the first 12 bytes are compared: 99.80% of correct mappings pass with 0.53% wrong acceptance, whereas comparing all 64 bytes drops the pass rate to 98.2%.
 - **data slots**: also an AOB of "instruction by instruction + `disp32` wildcard", resolving a RIP-relative global address (`UIManager`,
   `ms_apSingletonInstance`, `ms_pkCurrentGame`, etc., see `kAob_UIManager` in `UiInject.cpp`).
-  AOB generation/verification is handled by `tools/symdb.py aob`.
+  AOB generation/verification is handled by `tools/container.py aob` and `tools/aobgen.py` (the latter is covered in §7.7).
 
 ### 7.5 External modules
 
@@ -1454,30 +1499,214 @@ After a game update GameCore's RVAs change, while the symbol DB stores **old RVA
   missing imports → every Lua API entry degrades to a safe default + rate-limited logging, **without affecting plugin loading**. The only exception is `LuaPushBoolean`: that DLL does not export any `pushboolean`,
   so the implementation is a raw stack write that hard-codes `lua_State + 0x48` (`RawPushTValue`), and that offset must be re-verified on every game version change.
 
-### 7.6 Toolchain: `tools/symdb.py` (the only entry point)
+### 7.6 Toolchain: `tools/container.py` (symbol DB production line)
 
 The symbol DB production line is consolidated into one entry point with subcommands:
 
 | Subcommand | Purpose |
 |---|---|
 | `json-exe` | from IDA exports (`.funcs.txt` + `.rdata .asm`) + DRM-stripped exe → exe-version symdb JSON |
-| `module` | JSON + corresponding PE → single-module `C6SD` container (depends on `aob_helper.exe` / `normhash_helper.exe`) |
+| `module` | JSON + corresponding PE → single-module `C6SD` container (depends on `buildcalc.exe`; AOB masks come from `tools/aobgen.py`) |
 | `pack` | multiple single-module containers → `Civ6DllLoader.symdb.pack.bin` (`--module` may be repeated, `--list` only queries) |
 | `compress` | `pack.bin` → `C6XC` + LZMA1 envelope `.xp` (with SHA256 roundtrip verification) |
 | `validate` | independently validate `.bin` / `.xp` using the same parsing as the runtime |
 | `aob` | generate/verify the loader's AOB constants from the mask fingerprints in the container (`--emit-cpp` emits a paste-ready constant block) |
 | `all` | run the whole production line in one command: `module` ×3 → `pack` → `compress` → `validate` → deploy to `DllLoaderRuntime/` → clean the intermediate artifacts |
 
+**`all` only applies when the JSON matches the current exe.** All three symdb JSONs are snapshots
+from one particular IDA analysis and correspond to **that** version of the PE. Building with a newer exe makes the AOB bodies
+start in the middle of instructions, producing signatures that are well-formed but useless (measured: Dx11's AOB section grew
+from 761 KB to 1116 KB of LZMA, all noise).
+
+To rebuild against a matching PE, use `tools/container.py build`: it first checks what fraction of the JSON's function
+RVAs land on that PE's `pdata` starts and refuses to build below 60%, then runs module → pack → compress → validate → deploy.
+The pairing lives in the script's `PAIRS` (dx11 uses `Win64Steam_ori\CivilizationVI.exe.unpacked.exe`, gamecore uses
+`GameCore_XP2_FinalRelease - 副本.dll`).
+
+> Cross-version adaptation is `SymbolMatch`'s job at runtime (old RVA → new RVA); the AOB is only a fallback,
+> so an AOB body **must** come from the PE the JSON was built against, never from the current exe.
+
 **Deployment order is part of the production line**: first `validate` the candidates (`.pack.bin` and `.xp`), and only publish after they pass; publishing goes through
 "temporary file inside the target directory → verify the copy → `os.replace` atomic rename", and if any step fails the deliverable stays as it was (it is neither
 overwritten by a half-written file, nor replaced by a bad candidate when validation fails). When validation fails the candidate is kept in `tools/` for diagnosis.
 
-`rva_to_symbol` (RVA → symbol) covers **the three images gamecore / dx11 / dx12**: each image's symbol table is compressed into one
-zlib blob, and the Rust side `include_bytes!` embeds it into the exe at **compile time** — the deliverable is still a single file, and a query only decompresses
-the selected one. Rebuild: `python tools/gen_rva_map.py` then `tools/rva_to_symbol/build.bat` (one shot, including build and install).
+### 7.7 Toolchain: `tools/aobgen.py` (AOB generation / verification)
+
+AOBs are the only locating mechanism besides the symbol DB, and hand-written `kAob_*` constants are scattered across both
+projects. They are the things most likely to **fail silently** after a game update (no error, the hit count just becomes 0 or
+lands elsewhere), so the masks are not hand-copied — this tool decides by instruction semantics:
+
+| Part | Treatment | Reason |
+|---|---|---|
+| rel8/rel32 of `call`/`jmp`/`jcc` | wildcard | changes when code moves as a whole |
+| RIP-relative `disp` | wildcard | changes when the data section moves; **always 4 bytes** (capstone reports `disp_size` 2 for `66 C7 05 …`) |
+| absolute `disp32` with no base | wildcard | global array index in `[rax*8+disp32]` |
+| `disp32 >= ` the data section start RVA | wildcard | data-table indexes such as `[rdx+rax*8+0x2aca304]`; a struct offset cannot span the 16 MB `.text` |
+| struct offsets such as `[rcx+0x80]`, `[rbx+0x30]` | **keep** | stable across versions; they carry most of the uniqueness |
+| immediates such as `mov r8d, 4` | **keep** | semantic constants |
+| `movabs imm64` | wildcard only when it points into this image | division-reciprocal magic like `0x5555555555555554` must be kept |
+
+Four subcommands, matching the ways an AOB is consumed at runtime:
+
+| Subcommand | Purpose |
+|---|---|
+| `site` | site AOB: hit + `delta` = target. Three tags: `OK` unique / `IDX` several hits, not extended to uniqueness / `!!` not locatable. The `index` reported for `IDX` is **for manual diagnosis only** — it must not go into `HookInfo` (the ascending position shifts whenever the game is rebuilt); use `strings` / `vices` conjunction instead |
+
+**The window only grows inside the function body**: extension stops at the `.pdata` boundary. Growing past the end of a
+function to force uniqueness makes that "uniqueness" depend on the compiler's padding length and on how functions are laid out —
+one version later the padding changes and the whole pattern dies, which is far less reliable than a shorter pattern plus an
+`index`. For sites that are not in `.pdata` at all (thunks / trampolines) there is no body to bound by, so the scan stops
+at the first `int3`/`nop` run instead. Measured on `0x974CC0` (a 64-bit thunk): without the bound it slides into the
+neighbouring function and produces a bogus 42-byte unique; with it, an honest 26 bytes + `index=3`.
+
+**`--emit-cpp` emits a C++ table directly** (both `site` and `data`): struct name, array name, field set and order,
+and the header comment are all yours to choose; fields come from `rva aob delta index name`. A field that does not exist
+on some entries is skipped with a note (`data` slots have no `delta` — the hit is the referencing instruction itself and the
+global address is computed at runtime).
+
+```text
+python tools/aobgen.py site --exe <PE> --rva 0x951945 0x940542 \
+    --emit-cpp --struct MyAob --array kMyAobs --fields "aob index name" \
+    --note "for foo.cpp" --out MyAobs.h
+```
+| `data` | data-slot AOB: the `\| segments + xx xx xx xx` form, re-resolved to verify the address lands in the data section |
+| `vice` | given a target RVA, walk the function body (`.pdata` bounds) instruction by instruction and list every **direct call rel32 (`E8`)**: `callIndex` and callee. **Diagnostics only** — call-relation disambiguation now lives in the matching stage |
+| `check` | verify an existing AOB (plain text input): hit count, uniqueness, and `--cross` to compare per-hit positions against another PE |
+| `decode` | disassemble and show instruction boundaries plus the per-byte mask |
+
+Function-entry AOBs are `container.py aob`'s job (it starts from the mask fingerprints in the container) and are not duplicated here.
+
+`|` segments do not affect `ResolveByPattern` (they are skipped); only `ResolveDataByAob` uses them to decide which segment is
+the target instruction. `parse_pattern` therefore accepts both, so one piece of text works as a signature and as a data slot.
+
+Performance (16 MB `.text`, `--max-len 64`): **~8.5 ms per site**. Two optimizations matter: candidates are pre-filtered with
+`bytes.find` and then verified by numpy in one shot (not a Python byte loop); and because every candidate window starts at the
+same address, the long window's candidates are a subset of the short window's — so the seed is scanned once and then filtered
+per window, instead of rescanning the whole section for each length.
+
+### 7.8 Toolchain: `tools/remap.py` (batch RVA relocation)
+
+After a game update the functions in the exe move as a block and every RVA you wrote down is stale. This tool takes
+"the RVA's instruction plus the next few instructions" from the old build as a fingerprint, finds the same instruction
+in the new build, and derives the new RVA.
+
+```text
+python tools/remap.py --exe-old OLD.exe --exe NEW.exe --rva 0x9404F2 0x940542
+python tools/remap.py --exe-old OLD.exe --exe NEW.exe --rva -   # read from stdin
+```
+
+**The fingerprint uses a loose mask**: every disp / imm is wildcarded, only opcode / modrm / registers are kept.
+Cross-version location relies on the *sequence of instructions*, not on how a single instruction is masked — a data-section
+address moves while a struct offset does not, and single-instruction bytes cannot tell the two apart. Window sizes are tried
+longest first (28 / 20 / 14 … instructions): long ones are more selective, short ones tolerate edited code.
+
+**Sibling functions are matched by ordinal**: `AddRefIB/SPI/VB` are byte-identical apart from one global pointer, so once
+the disp32 is wildcarded the fingerprints are the same. The tool therefore compares ordinals: if the fingerprint hits N
+places in the old build and M in the new one, both sorted by RVA, and the old anchor is the K-th old hit, then the K-th new
+hit is the answer. N != M is reported as "ordinals do not line up, needs a human".
+
+**`delta` is recomputed from the old build** rather than taken as input: `delta = rva - anchor`, and after locating the new
+anchor `new_rva = new_anchor + delta`, with a check that the new instruction kept its length and that delta still falls
+inside it.
+
+It prints only, never writes a file. Measured on 51 sites: **9.5 s**, all successful with a uniform displacement. The output
+ends with a **displacement histogram**: nearly every site should share one displacement, and an outlier is suspect.
+
+Division of labour with `aobgen.py`: `aobgen check --cross` only **reports** whether an AOB still resolves in another build,
+while `remap.py` **computes the new RVA**.
+
+### 7.9 Toolchain: `rva_to_symbol` (RVA ↔ symbol)
+
+Covers **the three images gamecore / dx11 / dx12**: each image's symbol table is compressed into one zlib blob, and the Rust
+side `include_bytes!` embeds it into the exe at **compile time** — the deliverable is still a single file, and a query only
+decompresses the selected one. Rebuild: `python tools/gen_rva_map.py` then `tools/rva_to_symbol/build.bat` (one shot,
+including build and install).
+
+Three query modes:
+
+| Mode | Invocation | Notes |
+|---|---|---|
+| `rva` (default) | `-dx11 0x4D0D70` | RVA → `kind`/`demangled`/`mangled`/`vtable_xrefs` |
+| `symbol` | `-dx11 symbol <name>` | name → RVA. Exact match first, then a signature-stripped match that must be unambiguous; several RVAs are listed line by line |
+| `check` | `-dx11 check <RVA>:<name>` | bidirectional check; prints `OK`, or `!!` plus the RVA the name actually lives at |
+
+**The name → RVA index is not stored on disk**: it is just the same data re-sorted by `demangled`/`mangled`, and storing it
+separately would compress to another 2.8 MB (doubling the artifact) while building it at load time costs ~20 ms. `check` uses
+the forward table (fetch the `Entry` by RVA, then confirm the name resolves back to it), so mangled names work too.
 
 **Reproducibility boundary** (a settled conclusion in the tool docs): `JSON → .bin → pack.bin → .xp → deploy/validate` guarantees **byte-for-byte reproduction**;
 `IDA → JSON` **does not** (the JSON is a snapshot of one particular IDB, the function set depends on IDA's analysis state; all names come from the IDB).
+
+---
+
+### 7.10 Civ6SDK: the typed binding layer (a downstream consumer)
+
+`rva_to_symbol` answers "name ↔ address"; turning an address into "a method you can call directly" is the job of
+`include/Civ6SDK/` in the **other repository**, Civ6DllMods. The relationship is **consumption, not dependency** —
+the Loader never includes the SDK; the SDK asks the Loader for addresses through `HookAPI::ResolveByName`.
+
+#### Location and size
+
+| Item | Value |
+|---|---|
+| Location | `Civ6DllMods/include/Civ6SDK/` (**separate repository**) |
+| Size | 146 headers / ~36700 lines / ~1700 inline methods |
+| Coverage | 25 module directories (Entities / Managers / Lua / Effects / Map / Definitions / Cache / ...) |
+| Entry point | `Civ6SDK::Init(HookAPI*)` — called once from a plugin's `OnLoad` |
+
+#### Data sources: the map supplies signatures, symdb supplies availability
+
+This is the SDK's central trade-off, and it follows directly from the symbol-database model in §7:
+
+| Source | Supplies | Why |
+|---|---|---|
+| `GameCore_XP2_FinalRelease.map` (old build) | **signatures** (parameters, return type, const, static) | produced by the compiler — authoritative, not reverse-engineered |
+| the `rva_to_symbol` symbol database | **"can this name resolve in the current build"** | it is the same table the Loader queries at run time |
+
+**Only symbols present in both are accepted**: a name that exists in the map but not in symdb will inevitably fail to
+resolve at run time, so including it would only mislead. Conversely, the map's RVAs are from the 2023 build and
+**must not be used for reverse lookup** — querying symdb with an old RVA returns an entirely unrelated function.
+This is a hard constraint in the SDK's generation pipeline.
+
+The check: `tools/verify_symbols.py` feeds every symbol name in the SDK to `rva_to_symbol -gamecore symbol`;
+currently **3797 symbols, 0 failures**.
+
+#### Runtime self-test
+
+The SDK ships `Civ6SDK/SelfTest.h`, which bakes the 3797 symbols into a table and resolves each one through the
+Loader's `ResolveByName(kHookImageGameCoreXP2, name)`:
+
+```cpp
+Civ6SDK::Init(api);
+auto r = Civ6SDK::SelfTest::Run(api);   // r.total / r.resolved / r.failed
+```
+
+**This is a full acceptance test of the Loader symbol database by a downstream consumer** — if pdata coverage, name
+resolution or version alignment degrades in any way, this number drops immediately. Obtaining an address only proves
+"the name is right and the image contains it"; it does **not** prove the ABI (parameter order, sret slot), which only a
+real call can expose.
+
+#### Interface surface with the Loader
+
+The SDK uses exactly two HookAPI entries:
+
+| Entry | Purpose |
+|---|---|
+| `ResolveByName(image, name)` | resolving all 3797 symbols |
+| `Log` | reporting resolution failures and self-test results |
+
+In other words, **the SDK does not widen the Loader's ABI surface**: it builds on existing entries, so changing the SDK
+never requires touching `HookAPI.h` or rebuilding the Loader. This is precisely what lets the name-keyed contract in
+§3.4 accommodate a third-party binding layer.
+
+#### Known boundaries
+
+- The `Exe/` side (DX11/DX12) is **not implemented**: the two executables share zero `Graphics::` symbols, and all
+  862 common symbols belong to ForgeUI, whose per-version hardcoded strings make the payoff far below the risk.
+  The SDK keeps explanatory empty headers instead.
+- Engine containers (`std::vector<T, GameEffects::Memory::Allocator<T>>`) **cannot be treated as `std::vector`**:
+  identical layout, different allocator, so receiving by value and destructing crashes. The SDK provides a read-only
+  view through `Internal/Sret.h`; the ABI is confirmed by disassembly (this in RCX, sret in RDX).
 
 ---
 
@@ -1530,7 +1759,7 @@ call "E:\VisualStudio\Products\VC\Auxiliary\Build\vcvarsall.bat" x64
 |---|---|
 | `x64\<cfg>\Civ6DllLoader.runtime.dll` (renamed `winmm.dll`) | the game exe directory (`Base\Binaries\Win64Steam\` or `Win64\`) |
 | `x64\<cfg>\GameCore_XP2_Shell_FinalRelease.dll` + `Civ6DllLoader.runtime.dll` | `Binaries\Win64\` of the enabled mod |
-| `DllLoaderRuntime\Civ6DllLoader.symdb.bin.xp` | deployed directly by `symdb.py all` (compiled into the runtime's RCDATA 102) |
+| `DllLoaderRuntime\Civ6DllLoader.symdb.bin.xp` | deployed directly by `container.py build` (compiled into the runtime's RCDATA 102) |
 | `DllLoaderRuntime\Resources\Civ6DllLoader_FrontEndUI.{lua,xml}` | RCDATA 103/104, extracted by `UiInject::ExtractResources` into `<exe directory>\Civ6DllLoader\` |
 | version resource of `x64\<cfg>\Civ6DllLoader.runtime.dll` | RCDATA **105** (`CIV6_DLL_LOADER_VERSION_RESOURCE_ID`): install/self-update only reads it, never running the candidate DLL's `DllMain`/TLS/exports |
 
@@ -1566,7 +1795,7 @@ The table above is "accepted trade-offs". The ones below are **not design outcom
 | 3 | `ShouldSkipPluginFile` uses a filename blacklist rather than a whitelist | `common/ModScan.cpp` | a latent hazard: if the official build later adds a DLL in that directory, it may be mistakenly loaded as a third-party plugin |
 | 4 | draining waits on the "current generation" instead of the "this generation" `PluginInFlight::Owner` | `QuarantinePluginByOwner` / `UnloadPluginByOwnerId` in `PluginRegistry.cpp`, and `UnregisterOwner` in `Civ6MessageBus.cpp` | all three go through `Resolve(ownerId)`, the opposite of the per-generation design of `PluginEntry::inFlight` (§6.1). When the same ownerId is loaded concurrently, the old generation's in-flight callbacks never get drained → the old generation module is released → UAF. Currently masked by "loading is serialized on the game thread" |
 | 5 | **GameCore plugin detours have no in-flight counting** | `PluginInFlight.h` (self-declares that it does not cover detours), `WaitForDetourDrain` in `HookEngine.cpp` | draining only waits for the Loader's own 5 shared detours. Restoring the entry bytes excludes only **new** calls, not **in-flight** ones; afterwards `FreeLibrary` may unload onto a thread still inside the plugin detour. Global avoids this with "park, never unload", GameCore has no compensation (§9 table #4 describes the same class of risk) |
-| 6 | `PdataMatch` still judges identity when "the header identity matches but the pdata fingerprints differ" | `BuildNewTableImpl` in `PdataMatch.cpp` | after detecting the inconsistency it only logs and still sets `identical = true`; `CorrectRvaLocked` therefore returns the old RVA directly and skips all mapping validation (fail-open). It should go through `AlignTables` instead, and let `BuildNewTable` return false on zero match |
+| 6 | `SymbolMatch` still judges identity when "the header identity matches but the pdata fingerprints differ" | `BuildNewTableImpl` in `SymbolMatch.cpp` | after detecting the inconsistency it only logs and still sets `identical = true`; `CorrectRvaLocked` therefore returns the old RVA directly and skips all mapping validation (fail-open). It should go through `AlignTables` instead, and let `BuildNewTable` return false on zero match |
 | 7 | the release queue for GameCore plugin modules has a single outlet and is blocked by a condition | `UnloadDllDetour` in `LoaderHooks.cpp` | only after confirming that the engine cleared the hModule slot does it clear the window + flush the queue + reset `g_unloadIncomplete`, **with no else branch**. Once that condition does not hold: modules linger and leak, the teardown window is never cleaned (`Patch` then permanently refuses the old range), and `g_unloadIncomplete` stays true so the whole session loads no further GameCore plugins |
 | 8 | the `recordStale` branch of `HookEngine` does not clear the capture fields | `RemoveGameCoreDomainSiteRecords` in `HookEngine.cpp` | the success branch clears `hasCapture`/`retiring`/`captureOuts`, the failure branch only pulls the detour slot. At that point the entry still jumps to this site's stub and `hasCapture` is still true, while the plugin memory that `captureOuts` points to may already be freed → write-side UAF |
 

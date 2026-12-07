@@ -14,7 +14,7 @@
 
 | 能力面 | 数量 | 适用插件 | 用途 |
 | --- | --- | --- | --- |
-| 取址与映像查询 | 9 | 两者 | 把符号名 / RVA / AOB / 虚表槽变成可调用地址 |
+| 取址与映像查询 | 9 | 两者 | 把符号名 / RVA / 虚表槽变成可调用地址（AOB 只用于数据槽） |
 | 挂钩与补丁 | 3 | 两者 | 装 detour、改字节、撤销补丁 |
 | 插件间消息 | 3 | 两者 | 主题式广播与定向发送 |
 | Lua 原语 | 45 | 两者 | 直接操作 `lua_State`，读写表、调用、引用管理 |
@@ -37,7 +37,7 @@
 | --- | --- | --- | --- |
 | `IsImageLoaded` | `bool(HookImageId image)` | 两者 | 目标映像是否已加载 |
 | `GetImageInfo` | `bool(HookImageId image, HookImageInfo* outInfo)` | 两者 | 取基址 / 映像大小 |
-| `ResolveByRva` | `void*(HookImageId image, uintptr_t rva, size_t span)` | 两者 | RVA 解析，走 `PdataMatch` 跨版本矫正 |
+| `ResolveByRva` | `void*(HookImageId image, uintptr_t rva, size_t span)` | 两者 | RVA 解析，走 `SymbolMatch` 跨版本矫正 |
 | `ResolveByRvaEx` | `void*(image, rva, span, HookImageSection section)` | 两者 | 同上，可限定段；**不**做 pdata 矫正 |
 | `ResolveByName` | `void*(HookImageId image, const char* name)` | 两者 | 按符号名（demangled / mangled 均可）解析 |
 | `ResolveByPattern` | `void*(image, const char* pattern, HookImageSection section, uint32_t index)` | 两者 | AOB 特征码搜索，`??` 通配，`index` 从 1 起 |

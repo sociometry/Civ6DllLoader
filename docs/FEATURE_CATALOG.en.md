@@ -14,7 +14,7 @@ Everything the loader exposes, on one page: the **plugin API** (80 `HookAPI` ent
 
 | Capability | Count | Plugin domain | Purpose |
 | --- | --- | --- | --- |
-| Address resolution and image queries | 9 | both | Turn symbol names / RVAs / AOBs / vtable slots into callable addresses |
+| Address resolution and image queries | 9 | both | Turn symbol names / RVAs / vtable slots into callable addresses (AOB only for data slots) |
 | Hooking and patching | 3 | both | Install detours, write bytes, revert patches |
 | Inter-plugin messaging | 3 | both | Topic broadcast and direct send |
 | Lua primitives | 45 | both | Operate on `lua_State` directly: tables, calls, references |
@@ -37,7 +37,7 @@ Locating functions and data inside the game is the prerequisite for every hook a
 | --- | --- | --- | --- |
 | `IsImageLoaded` | `bool(HookImageId image)` | both | Whether the target image is loaded |
 | `GetImageInfo` | `bool(HookImageId image, HookImageInfo* outInfo)` | both | Base address and image size |
-| `ResolveByRva` | `void*(HookImageId image, uintptr_t rva, size_t span)` | both | RVA lookup with `PdataMatch` cross-version correction |
+| `ResolveByRva` | `void*(HookImageId image, uintptr_t rva, size_t span)` | both | RVA lookup with `SymbolMatch` cross-version correction |
 | `ResolveByRvaEx` | `void*(image, rva, span, HookImageSection section)` | both | Same, section-scoped; does **not** apply pdata correction |
 | `ResolveByName` | `void*(HookImageId image, const char* name)` | both | Symbol-name lookup (demangled or mangled) |
 | `ResolveByPattern` | `void*(image, const char* pattern, HookImageSection section, uint32_t index)` | both | AOB signature search, `??` wildcards, `index` is 1-based |

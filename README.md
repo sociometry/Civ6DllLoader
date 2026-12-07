@@ -30,8 +30,8 @@
 5. **交付接口** —— `OnLoad(const HookContext*)` 拿到的是**按名字取函数**的入口表（`ctx->Query("InstallHook")`），
    而不是固定布局的结构体；插件侧 `HookAPI.h` 把它填成本模块私有的一张表，之后照常调用。
    类别由插件自动导出的 `Civ6PluginKind` 与安装路径双向对账，不符即拒载。
-6. **取址** —— 插件用符号名 / RVA / AOB / 虚表槽取游戏内地址。符号名与旧 RVA 由内置 sidecar 符号库提供，
-   跨版本时由 `PdataMatch` 按 PE 异常展开表（`.pdata`）矫正到当前映像，AOB 作为兜底与校验。
+6. **取址** —— 插件用符号名 / RVA / 虚表槽取游戏内地址（**函数不再写 AOB**）。符号名与旧 RVA 由内置 sidecar 符号库提供，
+   跨版本时由 `SymbolMatch` 按 PE 异常展开表（`.pdata`）矫正到当前映像，并做函数体字节确认。AOB 仅用于数据槽（`ResolveDataByAob`）。
 7. **退场** —— 引擎调 `UnloadDLL` 时，detour 先做一次完整的逆序 teardown
    （还原入口字节 → 通知插件 → 调原函数卸 GameCore 及其 Lua 环境 → 释放插件模块），再放行原调用。
 
@@ -49,8 +49,8 @@
   也可注入前端（ForgeUI）主菜单。这是「只能替换规则集 DLL」的传统方案做不到的。
 - **多插件并行共存**：Loader 把规则集槽位永久指回官方 DLL，插件走自己的目录与扫描流水线，
   因此多个改同一块逻辑的独立 DLL 可以同时生效，**不再争抢 `LoadOrder`**，也不需要源码级合并。
-- **抗游戏更新**：`PdataMatch` 基于 `.pdata` 的滑动锚点 + 插值 + 序言哈希 + AOB 反推做跨版本 RVA 矫正，
-  磁盘缓存命中后直接生效；符号库用 `tools/symdb.py` 一条命令重建，插件侧以「符号名主路径 + AOB 兜底」定位。
+- **抗游戏更新**：`SymbolMatch` 基于 `.pdata` 的滑动锚点 + 插值 + 序言哈希 + AOB 反推做跨版本 RVA 矫正，
+  磁盘缓存命中后直接生效；符号库用 `tools/container.py` 一条命令重建，插件侧以「符号名主路径 + AOB 兜底」定位。
 - **双域生命周期隔离**：`Global`（随进程、永不卸载、可动 exe/系统库）与 `GameCore`（随对局加载、
   退局真卸载、只能动当前 GameCore 映像）由编译期成员裁剪、加载期类别对账、运行期地址域检查三重保证。
 - **统一挂钩站点与共享钩**：同一目标地址全进程只建一个 MinHook 实例，统一跳进 Loader 生成的 stub；
@@ -61,7 +61,8 @@
   退局严格逆序析构，避免引擎 Lua 环境释放后回调已卸载插件导致的悬垂崩溃。
 - **免编译的前端 UI**：`UI/FrontEnd/FrontEndUI_*.xml` + `.lua` 放进 Mod 目录即被挂进主菜单，不需要编译任何 DLL。
 - **可运维性**：`config.ini` 提供 `ENABLE_GLOBAL` / `ENABLE_GAMECORE` / `ENABLE_DEBUG_LOG` / `ENABLE_PROFILER`
-  四个开关；符号库匹配状态、耗时分析、结构化日志都直接可查；`tools/rva_to_symbol.exe` 单文件反查符号名。
+  四个开关；符号库匹配状态、耗时分析、结构化日志都直接可查；`tools/rva_to_symbol.exe` 单文件做 RVA ↔ 符号双向查询
+  （含 `check` 模式核对「这个 RVA 和这个符号名对不对得上」）。
 - **主菜单设置面板**：右上角齿轮里有开关面板，底部还有一枚「卸载加载器」——它把自身改名成
   `winmm_Old.dll`，重启后生效；tooltip 会列出**当前已启用且在用本加载器**的 Mod（这些 Mod 下次进
   对局会把加载器装回来，需要先禁用或取消订阅）。

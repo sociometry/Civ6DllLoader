@@ -9,6 +9,8 @@
 
 ---
 
+> 跨版本匹配的**实测基线与结论**（各阶段贡献、未匹配函数性质、插件实际成功率）见 [`MATCH_BASELINE.md`](MATCH_BASELINE.md)。
+
 ## 0. 一分钟速览
 
 ### 0.1 宿主背景与系统定位
@@ -30,8 +32,9 @@
 **Civ6DllLoader 的核心优势**：
 1. **突破 GameCore 局限（全域扩展）**：通过 EXE 导入表代理（`winmm.dll`）进入进程，使插件能力不再局限于 GameCore 范畴，能够拦截主程序 EXE、注入前端界面以及常驻监听；
 2. **完全接管加载逻辑，消除 LoadOrder 竞争**：拦截 EXE 内部的 `GameCore::LoadDLL`，将规则集槽位重定向回官方原版 DLL，同时接管插件扫描与加载流水线。多个符合规范的独立 DLL 插件可以并行加载、安全共存，消除了模组间对规则集 `LoadOrder` 的争抢；
-3. **完善的跨版本函数自动匹配（抗更新能力强）**：内置基于 PE 异常展开表（`.pdata`）的跨版本自动矫正机制（`PdataMatch`），结合滑动窗口锚点链、线性插值/外推、归一化函数头哈希及虚表反推，能够有效应对游戏未来的版本更新，大幅降低了游戏更新导致 Mod 符号失效的维护与适配成本。
-   > 匹配率**没有内置统计**：`PdataMatch` 只按条目打 `matched %zu` 计数日志，
+3. **完善的跨版本函数自动匹配（抗更新能力强）**：内置基于 PE 异常展开表（`.pdata`）的跨版本自动矫正机制（`SymbolMatch`），结合滑动窗口锚点链、区间按键单调配对（替代线性插值/外推）、归一化函数头哈希、函数体 AOB、**call 关系（vices）**、引用字符串与**调用图传播**，以及虚表反推，能够有效应对游戏未来的版本更新，大幅降低了游戏更新导致 Mod 符号失效的维护与适配成本。
+   > 插件侧因此**不再需要写函数 AOB**：`HookInfo` 只有 RVA / 符号名 / 虚表槽三种主路径，定位与消歧全部内化在匹配阶段。AOB 仅用于数据槽（`ResolveDataByAob`）。
+   > 匹配率**没有内置统计**：`SymbolMatch` 只按条目打 `matched %zu` 计数日志，
    > `GetMatchRatio` 也仅对 CrossVersion 返回真实匹配率。需要评估时以实机日志为准，
    > 不要引用本文档给出任何百分比（§7.3）。
 
@@ -77,7 +80,7 @@
 | `DllLoaderRuntime/RuntimeEntry.cpp` | DllMain、休眠检测、一次性启动线程 |
 | `DllLoaderRuntime/UiInject.cpp` | 主菜单 UI 注入（LoadUI detour + LuaContext） |
 | `DllLoaderRuntime/ImageAddress.cpp` | PE 映像注册与 RVA 换算 |
-| `DllLoaderRuntime/PdataMatch.cpp` | sidecar 解析 + pdata 匹配 + RVA 矫正 |
+| `DllLoaderRuntime/SymbolMatch.cpp` | sidecar 解析 + pdata 匹配（头哈希 / 函数体 AOB / vices 校验与调用者恢复 / 调用图传播 / 虚表反推）+ RVA 矫正 |
 | `DllLoaderRuntime/PatchRegistry.cpp` | 补丁账本（按地址存原始字节）；**Loader 不自动回滚**，见 §5.8 |
 | `DllLoaderRuntime/PluginInFlight.*` | 插件回调的在途登记与排空（**按加载代隔离**，见 §6.1） |
 | `DllLoaderRuntime/Civ6MessageBus.*` | 插件间消息；总线的全局实例与插件 ABI 转发层也在此 |
@@ -85,7 +88,7 @@
 | `DllLoaderRuntime/PluginTableAccess.h` | 插件表的只读门面（供 ScriptBridge / HookLoaderApi 查询，不暴露表本身） |
 | `common/ModScan.cpp` / `common/EnabledMods.*` | 插件扫描与"启用 Mod"过滤（**只作用于插件**；安装/自更新 loader 的候选不看启用集） |
 | `DllLoader/ShellBootstrap.cpp` | 薄壳侧的补装（首次安装；运行时自更新在 `LoaderUpdate.cpp`） |
-| `tools/symdb.py` | 符号库流水线（唯一入口，含 AOB 生成/核对） |
+| `tools/container.py` | 符号库流水线（唯一入口，含 AOB 生成/核对） |
 
 > 读源码的顺序建议：`HookLoaderApi.cpp`（看 ABI 表的 80 个指针各归谁）→ `PluginRegistry.cpp`（生命周期）
 > → `HookEngine.cpp`（挂钩）→ `ScriptBridge.cpp`（脚本面）。各模块的归属状态与门面直接看各头文件
@@ -223,29 +226,43 @@ EXE 的静态导入表中包含 `winmm.dll`（导入序号 15），Windows 加�
 
 ### 1.4 一次性启动线程（阶段 A）
 
-`RuntimeEntry.cpp` 的 DllMain 通过休眠检测后建一个**一次性**线程（`WorkerMain`），7 个步骤如下。
-**编号与 `WorkerMain` 里的注释一一对应**（代码里写的是 `1) / 1.2) / 1.5) / 2) / 2.5) / 3) / 4)` ——
-带小数的是后补插入的步骤，所以不连续，这是历史顺序的痕迹，不是笔误）：
+`RuntimeEntry.cpp` 的 DllMain 通过休眠检测后建一个**一次性**线程（`WorkerMain`），步骤如下。
+**本节按实际执行顺序重新编号**；代码里 `WorkerMain` 的注释仍带着历史上插入步骤留下的
+小数编号（`1.0) / 1.2) / 2.5)` 之类），两者顺序一致，以本节为准：
 
-**1)** `LoaderCore::InitEarly()`：`Logger::Init` + `VerifyHookApiTableProtection`（HookAPI 表必须落在只读页）
-   + `PdataMatch::Init`（加载 sidecar）+ **为当前 exe 变体建档** + `Runtime::InitMinHook`。
-   建档这一步（`RuntimeEntry.cpp` 的 `IdentifyExecutable()` 分支）容易被漏掉：`PdataMatch::Init` 成功
-   只是让 sidecar 可用，还要为**当前进程实际是 DX11 还是 DX12** 建一份 exe 符号表，供插件按旧 exe
-   RVA 作跨版本矫正。缺模块或建档失败一律 fail-closed：该映像的 `ResolveByRva`/`ResolveByName`
-   返回 `nullptr`，**不回退原 RVA**（原 RVA 在更新后本就是错的），所以这两种情况都会留醒目日志。
-   `ResolveByRva` 的这条 fail-closed 只加在**插件侧入口**（`ResolveByRvaImpl`）；确实要「已按新映像
-   坐标算好的原始 RVA」的调用方用 `ResolveByRvaEx(kSectionImage)`，Loader 内部基于已确认版本锚的取址
-   走各自的 `*Core`，都不受这条影响；
-**1.2)** `hks::InitHavokScript()` + `Localization::InitScript()`：两个**进程级静态导入**解析一次
-   （缺失只降级各自的 API，不影响插件加载；为什么放这一阶段见 §1.5）；
-**1.5)** `UiInject::ExtractResources()`：把内嵌的 FrontEnd UI 资源释放到 `<exe 目录>\Civ6DllLoader\` 子目录；
-**2)** `LoaderHooks::InstallAll()`：exe 域钩子。**两个都是必需项**：`LoadDLL` 或 `UnloadDLL` 任一
+**1)** `Logger::Init`（日志先行）。原本埋在 `InitEarly` 里，但下面两步都要写日志，所以单独提前；
+   `InitEarly` 里仍会再 Init 一次（append 模式，只多一行）。
+**2)** `LegacyProxyMigration::MigrateIfLegacyProxy`：仍是 `version.dll` 形态时把自己改名成
+   `winmm.dll`。必须早于自更新——`LoaderUpdate` 只认 `winmm.dll`。
+**3)** `LoaderUpdate::CheckAndApplyUpdate()`：**必须在符号库加载之前**。旧顺序放在 `InitEarly`
+   之后，结果是 sidecar 已经解压、跨版本匹配（20~40 秒）都跑完了才提示"有新 runtime"，用户
+   白等一次。现在先换 runtime，再决定要不要按当前版本做匹配。
+**4)** `LoaderCore::InitEarly()`：`VerifyHookApiTableProtection`（HookAPI 表必须落在只读页）
+   + `SymbolMatch::Init`（加载 sidecar）+ **为当前 exe 变体建档** + `Runtime::InitMinHook`。
+   建档这一步（`RuntimeEntry.cpp` 的 `IdentifyExecutable()` 分支）容易被漏掉：`SymbolMatch::Init`
+   成功只是让 sidecar 可用，还要为**当前进程实际是 DX11 还是 DX12** 建一份 exe 符号表，供插件
+   按旧 exe RVA 作跨版本矫正。缺模块或建档失败一律 fail-closed：该映像的
+   `ResolveByRva`/`ResolveByName` 返回 `nullptr`，**不回退原 RVA**（原 RVA 在更新后本就是错的），
+   所以这两种情况都会留醒目日志。这条 fail-closed 只加在**插件侧入口**（`ResolveByRvaImpl`）；
+   确实要「已按新映像坐标算好的原始 RVA」的调用方用 `ResolveByRvaEx(kSectionImage)`，Loader 内部
+   基于已确认版本锚的取址走各自的 `*Core`，都不受这条影响。
+**5)** `hks::InitHavokScript()` + `Localization::InitScript()`：两个**进程级静态导入**解析一次
+   （缺失只降级各自的 API，不影响插件加载；为什么放这一阶段见 §1.5）。
+**6)** `UiInject::ExtractResources()`：把内嵌的 FrontEnd UI 资源释放到 `<exe 目录>\Civ6DllLoader\` 子目录。
+**7)** `LoaderHooks::InstallAll()`：exe 域钩子。**两个都是必需项**：`LoadDLL` 或 `UnloadDLL` 任一
    校验失败都会把本次已建的钩子全部回滚。`UnloadDLL` 必需是因为插件模块的释放时机挂在它上面
-   （§2.4）——只装加载钩的话 GameCore 插件永远等不到释放点。
-   两个 `MH_CreateHook` 都成功、且引擎模块槽取址可用之后，才用一次
-   `MH_QueueEnableHook ×2 + MH_ApplyQueued` 同时启用：避免出现"只有加载钩生效"的窗口。
-**2.5)** `UiInject::Install()`：主菜单 UI 注入钩，失败静默降级；
-**3)** `LoaderUpdate::CheckAndApplyUpdate()`：runtime 级自更新检查（薄壳之外的第二道）；
+   （§2.4）——只装加载钩的话 GameCore 插件永远等不到释放点。两个 `MH_CreateHook` 都成功、且引擎
+   模块槽取址可用之后，才用一次 `MH_QueueEnableHook ×2 + MH_ApplyQueued` 同时启用：避免出现
+   "只有加载钩生效"的窗口。
+**8)** `UiInject::Install()`：主菜单 UI 注入钩，失败静默降级。
+**9)** `LoaderCore::LoadPluginsOf(PluginCategory::Global)`：扫描并加载 **Global 插件**。
+
+> **跨版本匹配期间的提示窗**（`MatchSplash`）：`BuildNewTable` 真正开跑跨版本管线时（磁盘缓存
+> 未命中）会弹一个置顶窗口，中英双语提示"检测到游戏版本更新，正在进行跨函数匹配，请勿关闭
+> 游戏"。窗口去掉 `WS_SYSMENU`（标题栏没有关闭按钮），`WM_CLOSE` / `Alt+F4` / `SC_CLOSE` 一律
+> 吞掉，由 `BuildNewTable` 的 RAII guard 在任意返回路径上关闭；命中缓存不弹。为什么需要：这一档
+> 实测 20~40 秒（叶子 AOB 单趟就 20 秒），游戏窗口看起来像死机，用户强杀进程会让匹配白跑、
+> 缓存也写不成。
 **4)** `LoaderCore::LoadPluginsOf(PluginCategory::Global)`：扫描并加载 **Global 插件**。
 
 这条线程**不常驻**：没有事件循环、没有 reconcile（见 §3.3）。此后一切都在游戏线程上由 detour 驱动。
@@ -788,7 +805,7 @@ Loader 在 `OnLoad` **之前** `GetProcAddress` 读它、**只判类别**（高 
 - 消息：`BroadcastMessage` / `RegisterMessageHandler` / `SendMessageTo`（§6.2）；
 - `Log`、映像元数据 `IsImageLoaded` / `GetImageInfo`；
 - 符号库状态：`GetSymbolDbState` / `GetSymbolDbMatchRatio`——参数是 `image` 标量，没有跨模块
-  指针可解引用，因此**不过域门、不取插件锁**，只读 `PdataMatch` 自己的快照（§7.3）。
+  指针可解引用，因此**不过域门、不取插件锁**，只读 `SymbolMatch` 自己的快照（§7.3）。
 - 本地化：`LocalizationLookup` / `LocStringBytes` / `LocCreate` / `LocDestroy` / `LocLookup` /
   `LocPushArgument` / `LocToUtf8`——走独立模块 `Localization_FinalRelease.dll` 的导出；
 - 开发者开关查询：`IsDebugLogEnabled`——纯读 `config.ini` 的缓存值，不过域门、不取插件锁。
@@ -1136,15 +1153,17 @@ HavokScript 给每个 `LuaThread` 维护**独立的环境表**（`LuaSystem::Lua
 
 **为什么钩 `LuaExposureLibrary::Register`**：
 
-- 它是**每个 thread 都会经过**的极少数函数之一：`LuaScriptSystem::RegisterThreadLibraries`
-  （UI / ForgeUI context 链路）与 `GameCore::ScriptSystem::CreateLuaThread`（GamePlay 链路）
-  都直接调它，因此两条链路都覆盖，而不是只有 UI；
-- 它只有 5 条指令（`48 8B 0D …` 读单例 → `E9` 尾跳 `CCallWithErrorHandling`），入参就是
-  该 thread 的 `lua_State*`；
-- 取址：`HookInfoExe` 双版本（DX11 RVA `0x974CC0` / DX12 RVA `0x982AE0`，两版函数大小都是
-  `0x1A`），AOB 兜底取同批目标里的第 3 个命中（两版顺序一致）。
+- 它是**每个 thread 都会经过**的函数：`GameCore::ScriptSystem::CreateLuaThread`（GamePlay 链路）
+  与 `AppLuaScriptSystem::RegisterThreadLibraries`（UI / ForgeUI context 链路）都直接调它，
+  因此两条链路都覆盖，而不是只有 UI；
+- 签名是 `AppLuaDBLibrary::Register(lua_State* mainState, lua_State* threadL)`：**第二个参数才是
+  该 thread 的 state**，第一个是所有 thread 共享的主 VM。各 thread 有独立的环境表，插件全局
+  必须挂到 `threadL` 上，所以 detour 只取第二个参数、显式忽略第一个；
+- 取址：`HookInfoExe` 双版本（DX11 RVA `0x2A11E0` / DX12 RVA `0x2A29A0`），**同一条 17 字节
+  AOB 在两版各唯一命中**（`aobgen.py check --cross` 报位移 +0x17C0）。AOB 本身唯一，不需要
+  任何多命中消歧。
 
-**踩过的两个坑（结论留档）**：
+**排除过的候选（结论留档）**：
 
 - 钩 `AppLuaLocaleLibrary::pRegister` 不行：`ExposeLibraryToThread` 的 trampoline 会先
   `hksi_lua_getglobal(L, "Locale")`，**只有结果为 nil 时**才 `lua_call` 进 `pRegister`。
@@ -1247,7 +1266,7 @@ detour 把插件的 C 闭包按 `exposedName` 写进游戏给的那张表；每�
 
 `ApiStack` = `{ top, base, alloc_top, bottom }`（各 8B），`top` 在 `+0x00`。
 
-> 改动 `HavokScript.cpp` / `PdataMatch` 的 Lua 相关偏移前，先按上表核对。换游戏版本必须重验。
+> 改动 `HavokScript.cpp` / `SymbolMatch` 的 Lua 相关偏移前，先按上表核对。换游戏版本必须重验。
 
 ---
 
@@ -1333,7 +1352,7 @@ detour 把插件的 C 闭包按 `exposedName` 写进游戏给的那张表；每�
 经 `Sidecar.rc` 编成 **RCDATA 102** 嵌进 runtime。加载顺序：先找同目录的旁路文件
 `Civ6DllLoader.symdb.bin`（开发时热替换），再退回资源。
 
-两层封装（细节与不变式见 `tools/symdb.py` 顶部文档）：
+两层封装（细节与不变式见 `tools/container.py` 顶部文档）：
 
 - **容器 `C6SD`（只有 v1 一种，没有 v2/v3/v4 分支）**：32B 头 + `ModuleDesc[]`（64B/条，含 imageId/baseSizeOfImage/baseTimeDateStamp
   与各块偏移）+ 每模块 5 个数据块（pdata / 符号表 / vtable 槽 / 名字堆 / AOB），全部 8B 对齐；
@@ -1343,9 +1362,9 @@ detour 把插件的 C 闭包按 `exposedName` 写进游戏给的那张表；每�
   信封 `originalSize` 与压缩流长度成合理比例、512MB 硬上限——畸形 sidecar 不会触发大分配，
   `Init` 另有 `try/catch` 兜底。
 
-### 7.3 PdataMatch（跨版本 RVA 矫正）
+### 7.3 SymbolMatch（跨版本 RVA 矫正）
 
-游戏更新后 GameCore 的 RVA 会变，而符号库里存的是**旧 RVA**（配旧 pdata 签名）。`PdataMatch` 负责把
+游戏更新后 GameCore 的 RVA 会变，而符号库里存的是**旧 RVA**（配旧 pdata 签名）。`SymbolMatch` 负责把
 `old_rva` 矫正成当前映像里的 `new_rva`：
 
 - `Init(runtimeModule)`：读 sidecar（文件 → 资源）→ 解信封 → 逐模块建上下文。整段有 `try/catch` 兜底：
@@ -1356,8 +1375,29 @@ detour 把插件的 C 闭包按 `exposedName` 写进游戏给的那张表；每�
      - 若时间戳不同，但整表所有项的 `(begin_rva, size, unwind_hash)` 逐项一致（纯二进制重编译），同样走恒等映射；
   2. **跨版本启发式匹配管线**：
      - **磁盘缓存**：尝试按 `(新表指纹, sidecar指纹)` 加载缓存文件（`LoadCache`/`SaveCache`），抽样校验通过后直接生效；
-     - **锚点提取与插值**：通过窗口哈希搜寻稳定锚点，经最长递增子序列（LIS）提取单调锚点链，在锚点之间进行线性插值，并在首尾两端向外推导；
-     - **序言与 AOB 校验补全**：计算新函数序言哈希，比对 `normHeadHash` 剔除失配项；随后执行头哈希局部恢复、函数体 AOB 恢复，最终合并叶子函数 AOB 与虚表槽位反推结果（并入 `leafMap`）。
+     - **锚点提取与插值**：通过窗口哈希搜寻稳定锚点，经最长递增子序列（LIS）提取单调锚点链，锚点之间与首尾两端统一按 (size, unwind) 的 key 顺序单调配对（不再线性摊派）；
+     - **内容证据按强度依次落子**（每一步都只在"仍然空着的槽位"里挑唯一候选）：
+       字符串反查（强）→ 调用图传播（深 3，宿主的第 N 条 call/lea 指向谁）→ vice 校验
+       （撤销 `conf >= 2` 且 call 关系站不住的映射）→ 序言头哈希全表恢复 → 函数体 AOB 全表恢复
+       → 调用者方向恢复。字符串交集唯一时**不允许**被 AOB 否决——AOB 掩码对跳转表 / 数据引用
+       会通配不全、假阴性不罕见；AOB 只在"多候选筛选"和"多数票兜底"两档里用。
+     - **段内单调配对（位置插值）**：只填到这一步仍然空着的槽位，候选还须与旧函数的
+       **被调用次数**一致（同族模板函数字节上分不开，被调用次数往往不同）。
+       **位置很关键**：必须在内容证据之后（否则猜出来的条目占住槽位，后续阶段全被挡住），
+       又必须在叶子 AOB 与 vtable 之前（vtable 定位依赖"已映射的 pdata 槽"作锚点，
+       挪到最后会让定位 4,652 → 2,830，连带丢掉三千多条叶子映射）。
+     - **第二轮（叶子 AOB 之后）**：叶子 AOB 单趟扫描 → 调用图传播（深 2）→ 字符串补漏
+       （槽位占用变化后，原先多候选的交集可能收敛到唯一）→ 调用图传播（深 2）→ 段内单调配对 → **被调集合裁决**
+        （AOB 多候选时用"旧函数调用了谁"挑唯一；0 个或 ≥2 个有交集则放弃）→ vtable 定位与槽回填。
+     - **vtable 定位的两个约束**：单槽定位只认 `conf <= 2`（段内配对的位置猜测当锚点会搜到兄弟类的 vtable，整表被写成别类的方法）；回填前逐槽用容器指纹校验，对不上不写。
+     - **vtable 分两轮**：第一轮只接受无歧义的 vtable 并记录已占用的新地址；第二轮对第一轮因单槽/多候选放弃的旧 vtable，先求候选交集，再排除第一轮已占用的新 vtable，只剩一个才接受。这样同一函数出现在多个 vtable（例如 `950B60` 同时在 City/Unit vtable）时，不会因为单槽命中两处而整表放弃。离线 `matchmode` 与运行时 `BuildVtableMap` 使用同一口径。
+      - **唯一性收口**：一个新函数只能被一个旧函数占用。按 conf → 被调集合裁决，判不出来就全部撤销（fail-closed）；`leafMap` 再与 `mapping` 去重（两边可能指向同一函数）。各阶段都是"能定位就写"，没有这一道时两个旧函数会写进同一个新函数。
+      - **内容证据覆盖插值**：同一条旧 RVA 既被位置插值填过、又在 `leafMap` 里有验证过的地址时，
+       以 `leafMap` 为准（插值按位次猜、看不见 `leafMap`；不对账就会"内容证据找到了、输出仍用插值结果"）。
+      - **被调集合裁决的上限**：它只能区分"被调不同"的候选。同形兄弟（模板实例、孪生 getter）
+        的被调也是兄弟、一一对应，把双方的 call 目标翻译到同一坐标系再比仍然打平——
+        实测 `roundtrip.py` 报出的 8 条矛盾 8/8 打平，反查候选的 70.5% 交集为空。
+        所以它只用于 AOB 多候选时打分选优，不能当独立判据，也不要指望它能收敛那批兄弟。
   
   *关于去 DRM 视图的补充说明*：上述构建判定使用的 `SizeOfImage` 均经过 `NormalizedSizeOfImage` 归一化处理（从末节向前剥离连续的 `.bind` 段后按节对齐重算）。原版 EXE 携带 `.bind` 段，其原始 `SizeOfImage` 比去 DRM 修改版大 0x33000，但两者的代码与 `.pdata` 逐字节相同。因此，凡涉及“该映像是否为同一构建”的判定（如 `BuildNewTable`、`ExeMatchesAnchor`），两端必须统一使用归一化尺寸进行比对；而所有内存越界与缓冲区边界检查，则必须使用 PE 原始尺寸（`OptionalHeader.SizeOfImage`）。
 - 缓存命中后按头/尾 + 最多 64 个等距条目做一次抽样自校验（`ValidateCachedMap`）。判定规则是「证据取强」：
@@ -1385,7 +1425,7 @@ detour 把插件的 C 闭包按 `exposedName` 写进游戏给的那张表；每�
   `ResolveByName` / `ResolveByPattern`（AOB 文本，带 `index` 取段内升序第 N 个命中）/ `ResolveByVTable`；
 - **符号库状态查询**（不过域门、不取插件锁）：`GetSymbolDbState(image)` /
   `GetSymbolDbMatchRatio(image)`——参数是 `image` 标量，没有跨模块指针，因此只需读
-  `PdataMatch` 自己的快照；
+  `SymbolMatch` 自己的快照；
 - **段相对 RVA（`ResolveByRvaEx` + 非 `kSectionImage`）**：查到的 section 坐标必须先过三道
   校验才允许换算成地址——零长度拒绝（与 `ResolveByRva` 同约定）、`rva < sectionSize`、
   `span <= sectionSize - rva`（减法比较，避免 `sectionSize - rva` 下溢），最后再判
@@ -1393,12 +1433,58 @@ detour 把插件的 C 闭包按 `exposedName` 写进游戏给的那张表；每�
   段范围检查：段尾之外的地址仍在映像内，会静默解析出有效指针；
 - **Loader 内部**（不经过插件 ABI，也不拿插件锁）：`LoaderCore::ResolveExeTarget(HookInfoExe)` 与
   `ResolveDataByAobCore(image, aob, index)`；
-- **exe 域双版本**：`HookInfoExe` = 每个变体（DX11/DX12）各一组「RVA + 唯一 AOB」，运行时按当前 exe
-  选一组：先 RVA（经 pdata 矫正），AOB 作为兜底/校验。例：`kExeLoadDLL` / `kExeUnloadDLL` /
-  `kExeGetRuleSet`（带 `index` 解决同码兄弟函数）；
+- **exe 域双版本**：`HookInfoExe` = 每个变体（DX11/DX12）各一个 RVA，运行时按当前 exe 选一个；
+  该 RVA 经 pdata 匹配矫正到当前映像，并用函数体字节确认（**函数不再写 AOB**）；
+- **消歧全部内化在匹配阶段**（头哈希 / 函数体 AOB / call 关系 vices / 引用字符串 /
+  调用者反推 / 调用图传播）。插件只描述「怎么找到它」——RVA、符号名或虚表槽，
+  **没有插件侧的 AOB 兜底链**了。
+  `ResolveDataByAob` 仍然保留，但只服务**数据槽**（全局变量、单例）。
+- **叶子函数全 .text 搜索**：`BuildLeafMap` 对不在 `.pdata` 里的叶子符号，
+  用 AOB 的最长连续必配段（≥8 字节）作种子在整个 `.text` 里定位，mask 全量验证，
+  唯一命中才采纳。不再限定"前后已匹配邻居之间"的区间——布局整体重排时那个区间本身就是错的。
+  实测（DX11 旧->新）：13,885 个叶子里 4,813 个能唯一定位（34.7%），其中
+  "有唯一前缀"的叶子 97.9% 命中（4,677/4,775），无前缀的只有 4.1%。
+- **序言头 hash 全表恢复**：`AlignTables` 末尾对仍未匹配的旧条目，用 sidecar 里的
+  `normHeadHash`（`min(SizeOfProlog,32)` 字节的归一化哈希）在**整张新表**里找唯一候选。
+  与位置无关，因此不受整体重排影响；判据只有"唯一且未被占用"才采纳。
+  实测口径（DX11）：无字节唯一前缀的函数里 72.2% 有 prolog 哈希可用（23,554 / 32,621），
+  剩下 27.8% 是无 prolog 的 thunk，只能靠调用关系。
+- **函数体 AOB 全表恢复**：`AlignTables` 在序言哈希恢复之后，对仍未匹配、且 sidecar 里带函数体
+  AOB 的旧条目，用 `body+mask` 在新表的**函数入口**处逐字节比对，唯一且未占用才采纳。
+  早期只在"前后已匹配锚点围出的区间"内搜，布局整体重排时区间本身就是错的、正确答案落在区间外；
+  这条理由对内容证据同样成立，故一并改成全表。搜索空间取 pdata 入口而不是 `.text` 每个字节——
+  命中本来就要求落在入口上，逐字节扫 16MB 是 O(未匹配数 × 16MB)，不可接受；用入口前 8 字节做种子索引。
+  **种子续比两边都要 +8**：种子从命中位置 `p` 开始，续比的是它第 8 字节之后，写成
+  `memcmp(img + p + 8, body + seedStart + 8, useSeed - 8)`。旧实现 img 侧漏了 `+8`，等于拿种子开头
+  去比 body 的第 9 字节——只要必配段超过 8 字节就必然失败，这类条目的命中数永远是 0，直接判"无命中"。
+  修正后 `leaf-AOB recovered` 159 → 974（DX11 叶子 70.80% → 80.47%，DX12 69.79% → 79.79%）。
+  代价是"该字节串是否在别的函数体中段出现过"不再检查（内联进宿主时 AOB 出现在宿主中段而非入口，
+  本就不该认），后续 `VerifyVices` 还会再筛一遍。
+- **字符串反查的引用扫描必须用真正的指令解码**：扫描 `.text` 里指向 `.rdata` 字符串的 RIP
+  相对引用时，不能按固定字节模式匹配（旧实现只认 `REX.W + (8D|8B) + ModRM(mod=00,rm=101)`）。
+  常量表（字符集、查表、掩码）常用 SSE 载入，`0F 28 05` / `66 0F 6F 05` 这类首字节根本不是 48/4C，
+  于是整批被漏掉，后果是"这段文本只被一个函数引用"的**假唯一**——字符串反查会把多个旧函数
+  全映射到同一个宿主。现改为 HDE 顺序解码（与 `NormHash` 同一个解码器），按到底。
+  实测一条 base62 字符表：旧扫描器只找到 1 个引用（`lea`），真实有 3 个（另两个是 `movaps`）。
+  修正后精度从 99.92%（2,518/2,520）升到 **100%（2,639/2,639）**，并且多认了 121 个。
+- **call 枚举必须逐条解码，且两端同口径**：容器构建期（`buildcalc vices`）用 HDE 解码、只对真正的
+  `call` 指令计数（1 起），而运行时的传播与 vice 校验一度按字节找 `0xE8`。`lea` 的 disp32 里
+  恰好是 `E8` 时会被多算一条，序号从这里整体错位——实测宿主 `0x330D90` 的 `lea r8, "%s\r\n"`
+  里就有一个，导致旧 `operator<<` 被推成相邻的 `operator>>`。两端都改成 hde64 解码后闭合。
+  另注意 `ImageOf(B)` 这类整映像拷贝必须提到 lambda 外，否则每次枚举都复制几十 MB。
+- **反向调用关系恢复**：`RecoverByCallers`（vice 校验之后）。正向 `vices` 只能**校验**已映射
+  条目（"我调用了谁"），反向能**新增**：把 `vices` 反转成 "callee -> 调用者"，对仍未被认领的旧
+  函数取其旧调用者集合、全部映射到新版位置、求这些新调用者各自 `E8` 目标集合的交集，
+  交集中落在新表入口且未被占用的恰好一个即采纳。价值在于克隆体（模板实例、同构 getter）
+  下游往往完全相同、递归多深都一样，而上游经常分属不同模块。实测（DX11，≥64B 未匹配 1,603 个）：
+  正向一级可分 255、正向二/三级**新增 0**、反向一级**新增 238**——该往"反"里走，不是往"深"里走。
+- **查询期只查表**：\`CorrectRvaInTables\` 命中 pdata 映射后直接返回新地址，不再做函数体 AOB
+  字节确认。AOB 只在建表期使用（AOB 恢复、叶子 AOB、vice 校验、vtable 槽回填、callee-pick，
+  以及 flatMap 构建时的筛选）；查询快路径查 \`flatMap\`，慢路径查 \`mapping\`/\`leafMap\`。
+  这样查询线程不做额外字节比较，也不会因为 AOB 跨版本失效而返回 0。
 - **数据槽**：同样是"逐段指令 + `disp32` 通配"的 AOB，解出 RIP 相对的全局地址（`UIManager`、
   `ms_apSingletonInstance`、`ms_pkCurrentGame` 等，见 `UiInject.cpp` 的 `kAob_UIManager`）。
-  AOB 的生成/核对由 `tools/symdb.py aob` 负责。
+  AOB 的生成/核对由 `tools/container.py aob` 与 `tools/aobgen.py` 负责（后者详见 §7.7）。
 
 ### 7.5 外部模块
 
@@ -1409,31 +1495,200 @@ detour 把插件的 C 闭包按 `exposedName` 写进游戏给的那张表；每�
   缺导入 → Lua API 逐个入口降级为安全默认值 + 限次日志，**不影响插件加载**。唯一的例外是 `LuaPushBoolean`：该 DLL 不导出任何 `pushboolean`，
   实现是硬编码 `lua_State + 0x48` 的原始栈写入（`RawPushTValue`），换游戏版本必须重验该偏移。
 
-### 7.6 工具链：`tools/symdb.py`（唯一入口）
+### 7.6 工具链：`tools/container.py`（符号库产线）
 
 符号库产线收在一个带子命令的入口里：
 
 | 子命令 | 作用 |
 |---|---|
 | `json-exe` | 从 IDA 导出（`.funcs.txt` + `.rdata .asm`）+ 去 DRM 的 exe → exe 版 symdb JSON |
-| `module` | JSON + 对应 PE → 单模块 `C6SD` 容器（依赖 `aob_helper.exe` / `normhash_helper.exe`） |
+| `module` | JSON + 对应 PE → 单模块 `C6SD` 容器（依赖 `buildcalc.exe`；AOB 的 mask 由 `tools/aobgen.py` 生成） |
 | `pack` | 多个单模块容器 → `Civ6DllLoader.symdb.pack.bin`（`--module` 可多次，`--list` 只查） |
 | `compress` | `pack.bin` → `C6XC` + LZMA1 信封 `.xp`（带 SHA256 roundtrip 校验） |
 | `validate` | 按运行时同款解析独立校验 `.bin` / `.xp` |
 | `aob` | 从容器里的 mask 指纹生成/核对 loader 的 AOB 常量（`--emit-cpp` 直接出可粘贴的常量块） |
 | `all` | 一条命令跑完产线：`module` ×3 → `pack` → `compress` → `validate` → 部署到 `DllLoaderRuntime/` → 清理中间产物 |
 
+**`all` 只适用于「JSON 与当前 exe 配套」的场合。** 三个 symdb JSON 都是某一次 IDA 分析的快照，
+对应的是**那个版本**的 PE；用新 exe 建出来的 AOB body 会落在指令中间，得到一堆格式合法但完全
+无效的特征码（实测 Dx11 的 AOB 段 LZMA 从 761 KB 涨到 1116 KB，全是噪声）。
+
+需要按配套 PE 重建时用 `tools/container.py build`：它先核对"JSON 里的函数 RVA 有多少落在该 PE 的
+`pdata` 起点上"，低于 60% 直接拒绝构建，通过后才走 module → pack → compress → validate → 部署。
+配套关系写在脚本的 `PAIRS` 里（dx11 用 `Win64Steam_ori\CivilizationVI.exe.unpacked.exe`，
+gamecore 用 `GameCore_XP2_FinalRelease - 副本.dll`）。
+
+> 跨版本适配是 `SymbolMatch` 在运行时做的事（旧 RVA → 新 RVA）。容器里的函数体 AOB 是
+> **匹配阶段内部**用的指纹，其 body **必须**来自 JSON 对应的那版 PE，不能顺手用当前 exe。
+> 插件侧不再写函数 AOB；`aobgen.py` 只负责数据槽（`data`）。
+
 **部署顺序是产线的一部分**：先 `validate` 候选（`.pack.bin` 与 `.xp`），通过后才发布；发布走
 「目标目录内临时文件 → 校验副本 → `os.replace` 原子换名」，任何一步失败交付物保持原样（既不会
 被半截文件覆盖，也不会在验证失败时被换成坏候选）。验证不过时候选保留在 `tools/` 供诊断。
 
-`rva_to_symbol`（RVA → 符号）覆盖 **gamecore / dx11 / dx12 三个映像**：每个映像的符号表各压成一份
-zlib 数据，由 Rust 侧 `include_bytes!` 在**编译期嵌入** exe —— 交付物仍是单个文件，查询时只解压选中的
-那一份。
+### 7.7 工具链：`tools/aobgen.py`（AOB 生成/核对）
+
+AOB 是符号库之外唯一的定位手段，两个项目里到处都有手写的 `kAob_*` 常量。这些常量最容易在游戏更新后
+**悄悄失效**（不报错、只是命中数变成 0 或落到别处），所以 mask 的生成不靠手抄，由这个工具按指令语义判定：
+
+| 部位 | 处理 | 理由 |
+|---|---|---|
+| `call`/`jmp`/`jcc` 的 rel8/rel32 | 通配 | 代码整体搬家就变 |
+| RIP 相对的 `disp` | 通配 | 数据段搬家就变；**一律抹 4 字节**（capstone 对 `66 C7 05 …` 会把 `disp_size` 报成 2） |
+| 无基址的绝对 `disp32` | 通配 | `[rax*8+disp32]` 的全局数组下标 |
+| `disp32 >= ` 数据段起始 RVA | 通配 | `[rdx+rax*8+0x2aca304]` 这类数据表索引；结构体偏移跨不过 16 MB 的 `.text`，不会误伤 |
+| `[rcx+0x80]`、`[rbx+0x30]` 等结构偏移 | **保留** | 跨版本不变，是唯一性的主力 |
+| `mov r8d, 4` 这类立即数 | **保留** | 语义常数 |
+| `movabs imm64` | 仅在指向本映像时通配 | `0x5555555555555554` 这种除法倒数魔数必须保留 |
+
+四个子命令，对应 AOB 在运行时被消费的几种方式：
+
+| 子命令 | 作用 |
+|---|---|
+| `site` | 函数站点 AOB：命中处 + `delta` = 目标。**仅供排查参考**——函数定位已改为 RVA/符号，不再写进代码 |
+| `data` | 数据槽 AOB：`\| 分段 + xx xx xx xx`，并回代验证解出的地址落在数据段 |
+| `vice` | 给定目标函数 RVA，逐指令扫函数体（`.pdata` 边界），列出每条**直接 call rel32（E8）**的 `callIndex` 与被调函数。**仅供排查参考**——联立消歧已内化到匹配阶段 |
+| `check` | 核对现成 AOB（纯文本输入）：命中数、能否唯一定位、`--cross` 比对另一个 PE 的命中位置是否逐个对得上 |
+| `decode` | 反汇编展示指令边界与逐字节 mask（排查用） |
+
+**窗口只在函数体内扩**：AOB 向后加长时以 `.pdata` 的函数边界为上界。越过函数末尾去凑唯一，"唯一"就是靠编译器的
+填充长度和函数排布撑起来的 —— 换个版本填充一变整条失效，比短一点配 `index` 靠不住得多。站点不在 `.pdata` 里
+（thunk / 跳板）时没有函数体可言，改为遇到 `int3`/`nop` 填充即停。实测 `0x974CC0`（64 位 thunk）：不加界会一路
+滑进邻居函数、产出 42 字节的假唯一；加上界后老实给 26 字节 + `index=3`。
+
+**`--emit-cpp` 可直接产出 C++ 表**（`site` / `data` 都支持）：结构体名、数组名、字段与顺序、`delta` 头部
+注释全部可指定，字段从 `rva aob delta index name` 里挑。某字段在该批条目里不存在时自动跳过并注明
+（`data` 槽没有 `delta` 可言 —— 命中处就是那条引用指令，全局地址是运行期现算的）。
+
+```text
+python tools/aobgen.py site --exe <PE> --rva 0x951945 0x940542 \
+    --emit-cpp --struct MyAob --array kMyAobs --fields "aob index name" \
+    --note "给 foo.cpp 用" --out MyAobs.h
+```
+
+函数入口的 AOB 由 `container.py aob` 负责（它从容器里的 mask 指纹出发），不在本工具里重复实现。
+
+`|` 分段对 `ResolveByPattern` 无影响（跳过），对 `ResolveDataByAob` 才决定"目标指令是哪一段"；
+`parse_pattern` 因此两者都接受，同一份文本既能做特征串也能做数据槽。
+
+性能（16 MB `.text`，`--max-len 64`）：**约 8.5 ms/个站点**。两处优化缺一不可：候选位置用
+`bytes.find` 粗筛 + numpy 一次性核验（不是 Python 逐字节循环）；以及"所有候选窗口起点相同 → 长窗口的
+候选必然是短窗口候选的子集"，所以只扫一次种子、再逐窗口过滤，而不是每个长度各扫一遍全段。
+
+### 7.8 工具链：`tools/remap.py`（批量 RVA 重定位）
+
+游戏更新后 exe 里的函数整体搬家，之前记下的 RVA 全部失效。本工具拿旧版里"从该 RVA 所在指令起、
+向后若干条指令"当指纹，去新版里找同一条指令，算出新 RVA。
+
+```text
+python tools/remap.py --exe-old OLD.exe --exe NEW.exe --rva 0x9404F2 0x940542
+python tools/remap.py --exe-old OLD.exe --exe NEW.exe --rva -   # 从 stdin 读
+```
+
+**指纹用松 mask**：所有 disp / imm 全通配，只留 opcode / modrm / 寄存器。跨版本定位靠的是多条指令
+连起来的序列，而不是单条指令怎么通配 —— 数据段地址会搬、结构体偏移不会，只凭单条指令的字节分不出
+这两者。窗口由长到短试（28 / 20 / 14 … 条指令），长的选择性好，短的能容忍代码被改过。
+
+**兄弟函数靠序号对应**：函数体逐字节相同、只差一个全局指针的那几个（`AddRefIB/SPI/VB`），通配掉
+disp32 之后指纹完全一样。所以比序号：同一指纹在旧版命中 N 处、新版命中 M 处，两边都按 RVA 升序，
+若 N == M 且旧版的锚点在旧版命中表里排第 K，则新版第 K 个就是它。N != M 直接报"序号对不上，需人工"。
+
+**delta 从旧版现算**，不接受外部输入：`delta = rva - anchor`，定位到新锚点后 `new_rva = new_anchor + delta`，
+并校验新指令长度未变、delta 未越出新指令。
+
+只打印，不写文件。实测 51 个站点 **9.5 秒**，全部成功、位移一致。输出末尾有一行**位移分布**：
+绝大多数站点应共享同一个位移，离群的就是可疑的。
+
+与 `aobgen.py` 的分工：`aobgen check --cross` 只**报告**"这条 AOB 在另一个版本里还能不能定位"，
+`remap.py` 则直接**算出新 RVA**。
+
+### 7.9 工具链：`rva_to_symbol`（RVA ↔ 符号）
+
+覆盖 **gamecore / dx11 / dx12 三个映像**：每个映像的符号表各压成一份 zlib 数据，由 Rust 侧
+`include_bytes!` 在**编译期嵌入** exe —— 交付物仍是单个文件，查询时只解压选中的那一份。
 重建：`python tools/gen_rva_map.py` 然后 `tools/rva_to_symbol/build.bat`（一键，含编译与安装）。
+
+三种查询模式：
+
+| 模式 | 写法 | 说明 |
+|---|---|---|
+| `rva`（默认） | `-dx11 0x4D0D70` | RVA → `kind`/`demangled`/`mangled`/`vtable_xrefs` |
+| `symbol` | `-dx11 symbol <名字>` | 名字 → RVA。先精确匹配，再按"去掉参数表"匹配且要求唯一；同名多地址逐行列出 |
+| `check` | `-dx11 check <RVA>:<名字>` | 双向核对，对得上打 `OK`，对不上打 `!!` 并给出该名字实际所在的 RVA |
+
+**名字 → RVA 的索引不落盘**：它只是把同一份数据的 `demangled`/`mangled` 反排一遍，单独存要再压进 2.8 MB
+（产物体积翻倍），而加载时现建只要 ~20 ms。`check` 走的是正向查表（先按 RVA 取 `Entry`，再确认名字能解析
+回来），所以 mangled 名字也能核对。
 
 **可复现边界**（工具文档里的定论）：`JSON → .bin → pack.bin → .xp → 部署/validate` 保证**逐字节复现**；
 `IDA → JSON` **不保证**（JSON 是某一份 IDB 的快照，函数集合取决于 IDA 的分析状态；名字全部来自 IDB）。
+
+---
+
+### 7.10 Civ6SDK：类型化绑定层（下游消费者）
+
+`rva_to_symbol` 解决的是"名字 ↔ 地址"；把地址变成"能直接调的方法"，是另一个仓库
+**Civ6DllMods** 里 `include/Civ6SDK/` 的事。两者是**消费关系，不是依赖关系** ——
+Loader 不 include SDK，SDK 通过 `HookAPI::ResolveByName` 向 Loader 要地址。
+
+#### 位置与规模
+
+| 项 | 值 |
+|---|---|
+| 位置 | `Civ6DllMods/include/Civ6SDK/`（**另一仓库**） |
+| 规模 | 146 个头文件 / 约 36700 行 / 约 1700 个内联方法 |
+| 覆盖 | 25 个模块目录（Entities / Managers / Lua / Effects / Map / Definitions / Cache / ...） |
+| 入口 | `Civ6SDK::Init(HookAPI*)` —— 插件 `OnLoad` 里调一次 |
+
+#### 数据来源：map 定签名，symdb 定可用性
+
+这是 SDK 的核心取舍，与 §7 的符号库模型直接相关：
+
+| 来源 | 提供什么 | 为什么 |
+|---|---|---|
+| `GameCore_XP2_FinalRelease.map`（旧版） | **签名**（参数表、返回类型、const、static） | 编译器产出的权威数据，不是逆推出来的 |
+| `rva_to_symbol` 的符号库 | **"这个名字当前版本能不能解析到"** | Loader 运行时查的就是这张表 |
+
+**只收两者都有的**：map 里有但 symdb 里没有的，运行期必然解析失败，收进来只会误导。
+反过来说，map 的 RVA 是 2023 年版的，**不能拿去做反查** —— 用旧 RVA 在 symdb 里查会得到
+完全不相干的函数。这一点在 SDK 的生成流程里是硬约束。
+
+核对手段：`tools/verify_symbols.py` 会把 SDK 里的每个符号名逐个交给 `rva_to_symbol -gamecore symbol`，
+当前是 **3797 个符号 0 失败**。
+
+#### 运行期自检
+
+SDK 附带 `Civ6SDK/SelfTest.h`，把 3797 条符号编成表，用 Loader 的
+`ResolveByName(kHookImageGameCoreXP2, name)` 逐条解析并统计：
+
+```cpp
+Civ6SDK::Init(api);
+auto r = Civ6SDK::SelfTest::Run(api);   // r.total / r.resolved / r.failed
+```
+
+**这是 SDK 对 Loader 符号库的一次全量验收** —— 如果符号库的 pdata 覆盖、名字解析、
+版本对齐任何一环有退化，这个数字会立刻掉下来。取到地址只证明"名字对、映像里有"，
+**不证明 ABI 对**（参数顺序、sret 槽位），后者只有真正调用才会暴露。
+
+#### 与 Loader 的接口面
+
+SDK 只用到两个 HookAPI 入口：
+
+| 入口 | 用途 |
+|---|---|
+| `ResolveByName(image, name)` | 全部 3797 个符号的解析 |
+| `Log` | 解析失败与自检结果 |
+
+也就是说 **SDK 不扩大 Loader 的 ABI 面**：它建在既有入口之上，改 SDK 不需要动 `HookAPI.h`，
+不需要重编 Loader。这也是 §3.4 那套"按名字交付"的契约能容下第三方绑定层的原因。
+
+#### 已知边界
+
+- `Exe/` 侧（DX11/DX12）**没有做**：两个 exe 的 `Graphics::` 符号交集为 0，862 个共有符号
+  全部是 ForgeUI 的，各自版本又是硬编码字符串，收益远低于风险。SDK 里留有说明性空文件。
+- 引擎容器（`std::vector<T, GameEffects::Memory::Allocator<T>>`）**不能当 `std::vector` 用**：
+  布局相同但分配器不同，按值接收后析构会崩。SDK 用 `Internal/Sret.h` 提供只读视图，
+  ABI 已在反汇编上确认（this 在 RCX、sret 在 RDX）。
 
 ---
 
@@ -1486,7 +1741,7 @@ call "E:\VisualStudio\Products\VC\Auxiliary\Build\vcvarsall.bat" x64
 |---|---|
 | `x64\<cfg>\Civ6DllLoader.runtime.dll`（改名 `winmm.dll`） | 游戏 exe 目录（`Base\Binaries\Win64Steam\` 或 `Win64\`） |
 | `x64\<cfg>\GameCore_XP2_Shell_FinalRelease.dll` + `Civ6DllLoader.runtime.dll` | 启用 Mod 的 `Binaries\Win64\` |
-| `DllLoaderRuntime\Civ6DllLoader.symdb.bin.xp` | 由 `symdb.py all` 直接部署（编进 runtime 的 RCDATA 102） |
+| `DllLoaderRuntime\Civ6DllLoader.symdb.bin.xp` | 由 `container.py build` 直接部署（编进 runtime 的 RCDATA 102） |
 | `DllLoaderRuntime\Resources\Civ6DllLoader_FrontEndUI.{lua,xml}` | RCDATA 103/104，由 `UiInject::ExtractResources` 释放到 `<exe 目录>\Civ6DllLoader\` |
 | `x64\<cfg>\Civ6DllLoader.runtime.dll` 的版本资源 | RCDATA **105**（`CIV6_DLL_LOADER_VERSION_RESOURCE_ID`）：安装/自更新只读它，不执行候选 DLL 的 `DllMain`/TLS/导出 |
 
@@ -1522,7 +1777,7 @@ call "E:\VisualStudio\Products\VC\Auxiliary\Build\vcvarsall.bat" x64
 | 3 | `ShouldSkipPluginFile` 用文件名黑名单而非白名单 | `common/ModScan.cpp` | 存在隐患：若官方将来在目录下新增 DLL，可能会被误当成第三方插件加载 |
 | 4 | 排空等的是「当前代」而非「本代」的 `PluginInFlight::Owner` | `PluginRegistry.cpp` 的 `QuarantinePluginByOwner` / `UnloadPluginByOwnerId`、`Civ6MessageBus.cpp` 的 `UnregisterOwner` | 三处都走 `Resolve(ownerId)`，与 `PluginEntry::inFlight` 的按代设计相反（§6.1）。并发加载同一 ownerId 时旧代在途回调等不到排空 → 旧代模块被 release → UAF。当前靠「加载只在游戏线程串行」掩盖 |
 | 5 | **GameCore 插件 detour 没有在途计数** | `PluginInFlight.h`（自述不覆盖 detour）、`HookEngine.cpp` 的 `WaitForDetourDrain` | 排空只等 Loader 自己的 5 个共享 detour。还原入口字节只排除**新**调用，不排除**在途**调用；此后 `FreeLibrary` 可能卸在仍在插件 detour 里的线程上。Global 用「驻留不卸」规避，GameCore 没有补偿（§9 表 #4 说的是同一类风险） |
-| 6 | `PdataMatch` 在「头身份一致但 pdata 指纹不同」时仍判恒等 | `PdataMatch.cpp` 的 `BuildNewTableImpl` | 检测到不一致后只打日志，仍置 `identical = true`；`CorrectRvaLocked` 会因此直接返回旧 RVA、跳过一切映射校验（fail-open）。应改走 `AlignTables`，零匹配则让 `BuildNewTable` 返回 false |
+| 6 | `SymbolMatch` 在「头身份一致但 pdata 指纹不同」时仍判恒等 | `SymbolMatch.cpp` 的 `BuildNewTableImpl` | 检测到不一致后只打日志，仍置 `identical = true`；`CorrectRvaLocked` 会因此直接返回旧 RVA、跳过一切映射校验（fail-open）。应改走 `AlignTables`，零匹配则让 `BuildNewTable` 返回 false |
 | 7 | GameCore 插件模块的释放队列只有一个出口且被条件卡住 | `LoaderHooks.cpp` 的 `UnloadDllDetour` | 只有确认引擎把 hModule 槽清零才清窗口 + 冲刷队列 + 复位 `g_unloadIncomplete`，**没有 else 分支**。一旦该条件不成立：模块滞留泄漏、teardown 窗口永不清理（`Patch` 对旧区间恒拒绝）、`g_unloadIncomplete` 恒真使整个会话不再加载任何 GameCore 插件 |
 | 8 | `HookEngine` 的 `recordStale` 分支不清 capture 字段 | `HookEngine.cpp` 的 `RemoveGameCoreDomainSiteRecords` | 成功分支清了 `hasCapture`/`retiring`/`captureOuts`，失败分支只拔 detour 槽。此时入口仍跳本站 stub、`hasCapture` 仍为 true，`captureOuts` 指向的插件内存可能已释放 → 写侧 UAF |
 
@@ -1617,4 +1872,18 @@ call "E:\VisualStudio\Products\VC\Auxiliary\Build\vcvarsall.bat" x64
 - 代码里的"为什么不这样写"注释应指向本文件对应小节，而不是复述一遍。
 
 
+
+
+#### 叶子 AOB 恢复的起点反推
+
+容器里的 AOB 窗口现在带 `windowOffset`（窗口相对函数起点的偏移）。叶子阶段在
+整个 .text 里搜窗口命中后，候选起点 = 命中位置 − windowOffset，而不是把命中位置
+直接当起点。反推出来的起点还要过两道检验：
+
+1. **填充边界**：起点前一字节必须是 `0xCC`(int3) 或 `0x90`(nop)，或者它本身就是
+   某个 .pdata 条目起点。没有这道检验，窗口会在别的函数体内部命中，反推出的
+   "起点"落在函数中段。
+2. **占位**：该起点不能已经被其它映射/恢复占住，否则会覆盖可信结果。
+
+`windowOffset == 0` 的条目行为不变（命中位置就是起点），只加占位校验。
 
