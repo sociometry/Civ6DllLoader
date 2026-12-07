@@ -12,6 +12,7 @@
 // 阶段 6 随表一起搬走 —— 声明与调用方不变。
 
 #include <optional>
+#include <string>
 
 #include <Windows.h>
 
@@ -30,6 +31,10 @@ namespace PluginRegistry {
 //
 // 地址不在任何已加载模块内、或模块不对应任何插件 -> nullopt。
 std::optional<PluginDomain::CallerPluginInfo> ResolveOwnerByModule(HMODULE module);
+
+// 按 HMODULE 取插件的短名（DLL 文件名去掉扩展名），只用于日志前缀。
+// 查不到返回空串。调用方【不得】持有 g_pluginLifecycleMutex。
+std::string ResolveDisplayNameByModule(HMODULE module);
 
 // 该 owner 是否处于 Loading/Active（即"还活着、可以给它注册东西"）。
 //

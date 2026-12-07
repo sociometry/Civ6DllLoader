@@ -24,7 +24,7 @@ std::optional<CallerPluginInfo> RequirePluginOwner(const void* codeAddress,
                                                    const char* apiName) {
     auto owner = ResolvePluginOwnerForAddress(codeAddress);
     if (!owner || owner->ownerId.empty()) {
-        Logger::Log("%s rejected: caller/callback is not an active plugin", apiName);
+        Logger::Error("%s rejected: caller/callback is not an active plugin", apiName);
         return std::nullopt;
     }
     return owner;
@@ -41,7 +41,7 @@ bool TargetInCurrentGameCore(void* target) {
 bool RequireGameCoreOwner(const void* codeAddress, const char* apiName) {
     const auto owner = ResolvePluginOwnerForAddress(codeAddress);
     if (!owner || owner->category != LoaderCore::PluginCategory::GameCore) {
-        Logger::Log("%s rejected: GameCore-only API called by %s", apiName,
+        Logger::Error("%s rejected: GameCore-only API called by %s", apiName,
             owner ? CategoryNameForLog(owner->category) : "unknown");
         return false;
     }
@@ -52,7 +52,7 @@ bool RequireGameCoreOwner(const void* codeAddress, const char* apiName) {
 bool RequireGlobalOwner(const void* codeAddress, const char* apiName) {
     const auto owner = ResolvePluginOwnerForAddress(codeAddress);
     if (!owner || owner->category != LoaderCore::PluginCategory::Global) {
-        Logger::Log("%s rejected: Global-only API called by %s", apiName,
+        Logger::Error("%s rejected: Global-only API called by %s", apiName,
             owner ? CategoryNameForLog(owner->category) : "unknown");
         return false;
     }
@@ -90,7 +90,7 @@ bool IsTargetOpenToCaller(LoaderCore::PluginCategory caller, const void* target,
         ? inGameCore
         : (!inGameCore && RangeInsideOneLoadedModule(target, 1));
     if (!ok) {
-        Logger::Log("%s rejected: target %p is not open to caller (%s)",
+        Logger::Error("%s rejected: target %p is not open to caller (%s)",
             apiName, target, CategoryNameForLog(caller));
     }
     return ok;
@@ -104,7 +104,7 @@ bool IsImageOpenToCaller(LoaderCore::PluginCategory caller, HookImageId image, c
         image == kHookImageGameCoreXP1 || image == kHookImageGameCoreXP2;
     const bool ok = (caller == LoaderCore::PluginCategory::GameCore) ? gameCoreFamily : !gameCoreFamily;
     if (!ok) {
-        Logger::Log("%s rejected: image %u is not open to caller (%s)",
+        Logger::Error("%s rejected: image %u is not open to caller (%s)",
             apiName, static_cast<unsigned>(image), CategoryNameForLog(caller));
     }
     return ok;
@@ -131,7 +131,7 @@ bool IsRangeOpenToCaller(LoaderCore::PluginCategory caller, const void* target, 
         ok = disjoint && RangeInsideOneLoadedModule(target, len);
     }
     if (!ok) {
-        Logger::Log("%s rejected: range %p len=%zu is not open to caller (%s)",
+        Logger::Error("%s rejected: range %p len=%zu is not open to caller (%s)",
             apiName, target, len, CategoryNameForLog(caller));
     }
     return ok;

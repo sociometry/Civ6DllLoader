@@ -18,12 +18,15 @@
 #include "LoaderUpdate.h"
 #include "ModScan.h"
 #include "PatchRegistry.h"
-#include "PdataMatch.h"
+#include "SymbolMatch.h"
 #include "PluginBoundary.h"
 #include "PluginDomain.h"
+#include "PristineImage.h"
 #include "PluginInFlight.h"
 #include "Runtime.h"
 #include "ScriptBridge.h"
+#include "EffectRegistry.h"
+#include "RequirementRegistry.h"
 #include "TeardownWindow.h"
 #include "../common/EnabledMods.h"
 #include "../common/Logger.h"
@@ -241,16 +244,30 @@ std::optional<PluginDomain::CallerPluginInfo> PluginRegistry::ResolveOwnerByModu
         if (!g_activePluginOwner.empty() && module == g_activePluginModule &&
                 entry.ownerId == g_activePluginOwner &&
                 entry.state != PluginState::Quarantined) {
-            return PluginDomain::CallerPluginInfo{ entry.ownerId, entry.category };
+            return PluginDomain::CallerPluginInfo{
+                entry.ownerId, entry.category, ModScan::WideToNarrow(entry.name) };
         }
         // 规则 2：任意 Loading/Active 的同模块插件
         if ((entry.state == PluginState::Loading ||
                 entry.state == PluginState::Active) &&
                 entry.handle == module) {
-            return PluginDomain::CallerPluginInfo{ entry.ownerId, entry.category };
+            return PluginDomain::CallerPluginInfo{
+                entry.ownerId, entry.category, ModScan::WideToNarrow(entry.name) };
         }
     }
     return std::nullopt;
+}
+
+// ==== ResolveDisplayNameByModule ====
+std::string PluginRegistry::ResolveDisplayNameByModule(HMODULE module) {
+    if (!module) return {};
+    lock_guard<std::recursive_mutex> lock(g_pluginLifecycleMutex);
+    for (const auto& entry : g_plugins) {
+        if (entry.handle != module) continue;
+        if (entry.state == PluginState::Quarantined) continue;
+        return ModScan::WideToNarrow(entry.name);
+    }
+    return {};
 }
 
 // ==== RegisterPluginMessageHandler ====
@@ -265,17 +282,17 @@ static bool RegisterPluginMessageHandler(const std::wstring& owner, MessageHandl
             [&owner](const PluginEntry& entry) { return entry.ownerId == owner; });
         if (plugin == g_plugins.end() ||
             (plugin->state != PluginState::Loading && plugin->state != PluginState::Active)) {
-            Logger::Log("RegisterMessageHandler rejected: plugin is not loading/active");
+            Logger::Error("RegisterMessageHandler rejected: plugin is not loading/active");
             return false;
         }
         const auto callbackOwner = PluginDomain::ResolvePluginOwnerForAddress(reinterpret_cast<const void*>(handler));
         if (!callbackOwner || callbackOwner->ownerId != owner) {
-            Logger::Log("RegisterMessageHandler rejected: callback does not belong to plugin");
+            Logger::Error("RegisterMessageHandler rejected: callback does not belong to plugin");
             return false;
         }
         handlerName = ModScan::WideToNarrow(plugin->name);
         if (handlerName.empty() || handlerName == "Loader") {
-            Logger::Log("RegisterMessageHandler rejected: empty or reserved plugin name");
+            Logger::Error("RegisterMessageHandler rejected: empty or reserved plugin name");
             return false;
         }
     }
@@ -288,7 +305,7 @@ static bool RegisterPluginMessageHandler(const std::wstring& owner, MessageHandl
                 return entry.ownerId == owner &&
                     (entry.state == PluginState::Loading || entry.state == PluginState::Active);
             });
-        if (!active) Logger::Log("RegisterMessageHandler rejected: plugin stopped before registration");
+        if (!active) Logger::Error("RegisterMessageHandler rejected: plugin stopped before registration");
         return active;
     });
 }
@@ -327,7 +344,7 @@ bool GetImageInfoImpl(HookImageId image, HookImageInfo* outInfo) {
     // 而 GameCore 分支的写发生在 ImageAddress::g_mutex 内。坏地址在这里出错会泄漏
     // 那两把锁，所以进锁前先做读写探测（VirtualQuery 不会出错）。
     if (!PluginBoundary::IsReadableWritable(outInfo, sizeof(HookImageInfo))) {
-        Logger::Log("GetImageInfo rejected: outInfo not readable+writable %p (need %zu bytes)",
+        Logger::Error("GetImageInfo rejected: outInfo not readable+writable %p (need %zu bytes)",
             static_cast<const void*>(outInfo), sizeof(HookImageInfo));
         return false;
     }
@@ -345,7 +362,7 @@ namespace PluginRegistry {
 __declspec(noinline) bool HookPatch(void* target, const void* bytes, size_t len) {
     if (!target || !bytes || len == 0) return false;
     if (len > PluginBoundary::kMaxPluginRawBytes) {
-        Logger::Log("Patch rejected: len=%zu over limit (%zu)",
+        Logger::Error("Patch rejected: len=%zu over limit (%zu)",
             len, PluginBoundary::kMaxPluginRawBytes);
         return false;
     }
@@ -354,7 +371,7 @@ __declspec(noinline) bool HookPatch(void* target, const void* bytes, size_t len)
     std::vector<uint8_t> bytesCopy(len);
     if (!PluginBoundary::CopyRawBytes(bytes, bytesCopy.data(), len,
             PluginBoundary::kMaxPluginRawBytes)) {
-        Logger::Log("Patch rejected: bytes pointer unreadable %p", bytes);
+        Logger::Error("Patch rejected: bytes pointer unreadable %p", bytes);
         return false;
     }
 
@@ -362,7 +379,7 @@ __declspec(noinline) bool HookPatch(void* target, const void* bytes, size_t len)
     PluginBoundary::LoaderLockScope pbLockScope;
     if (PluginDomain::TargetInTearingDownGameCore(target)) return false;
     if (HookEngine::OverlapsHookPrologue(target, len)) {
-        Logger::Log("Patch rejected: %p overlaps a hooked prologue window (%zu bytes); "
+        Logger::Error("Patch rejected: %p overlaps a hooked prologue window (%zu bytes); "
                     "InstallHook/Unpatch it first", target, HookEngine::kHookPrologueWindow);
         return false;
     }
@@ -411,18 +428,28 @@ bool AttachGameCore(HMODULE gameCore) {
     const DWORD sizeOfImage = GetModuleSizeOfImage(gameCore);
     const HookImageId image = ImageAddress::IdentifyGameCore(gameCore);
     if (sizeOfImage == 0 || image == kHookImageInvalid) {
-        Logger::Log("GameCore rejected: invalid or unknown PE image");
+        Logger::Error("GameCore rejected: invalid or unknown PE image");
         return false;
     }
-    // XP2：先建 pdata 矫正表（sidecar 由 RuntimeEntry InitEarly 装载）。失败 = 无法矫正，
-    // 拒绝注入（GameCore 本身照常运行）。
-    if (PdataMatch::HasContext(image) && !PdataMatch::BuildNewTable(image, gameCore)) {
-        Logger::Log("GameCore rejected: pdata table build failed");
-        return false;
+    // pdata 矫正表在启动时就已经按**磁盘文件**建好（不依赖模块已加载，也不受
+    // MinHook / 第三方补丁影响）。这里只确认"加载的这个 GameCore 就是建表用的那份文件"：
+    // 比对 PE 头里的 SizeOfImage + TimeDateStamp，两个整数比较，不碰内容。
+    if (SymbolMatch::HasContext(image)) {
+        const auto* dos2 = reinterpret_cast<const IMAGE_DOS_HEADER*>(gameCore);
+        const auto* nt2 = reinterpret_cast<const IMAGE_NT_HEADERS*>(
+            reinterpret_cast<const uint8_t*>(gameCore) + dos2->e_lfanew);
+        if (!SymbolMatch::MatchesDiskBuild(image, nt2->OptionalHeader.SizeOfImage,
+                nt2->FileHeader.TimeDateStamp)) {
+            Logger::Error("GameCore: loaded image differs from the disk build used at startup - "
+                          "correction disabled for image=%u", static_cast<unsigned>(image));
+        }
     }
 
+    // 重载时旧映像的磁盘视图必须作废，否则新 DLL 的 AOB 会拿旧文件的字节去扫。
+    PristineImage::Reset(image);
+
     if (!ImageAddress::AttachGameCore(gameCore)) {
-        Logger::Log("GameCore rejected: ImageAddress attach failed");
+        Logger::Error("GameCore rejected: ImageAddress attach failed");
         return false;
     }
     HookImageInfo info{ sizeof(HookImageInfo) };
@@ -452,7 +479,7 @@ __declspec(noinline) static OnLoadOutcome CallOnLoadSafe(OnLoadFunc onLoad, cons
     __try {
         outcome.ok = onLoad(LoaderCore::RuntimeHookContext()) != 0;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        Logger::Log("OnLoad crashed in plugin %s code=0x%08X", name, GetExceptionCode());
+        Logger::Error("OnLoad crashed in plugin %s code=0x%08X", name, GetExceptionCode());
         outcome.crashed = true;
     }
     return outcome;
@@ -463,7 +490,7 @@ static void CallOnUnloadSafe(OnUnloadFunc onUnload, const char* name) {
     __try {
         onUnload();
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        Logger::Log("OnUnload crashed in plugin %s code=0x%08X", name ? name : "?", GetExceptionCode());
+        Logger::Error("OnUnload crashed in plugin %s code=0x%08X", name ? name : "?", GetExceptionCode());
     }
 }
 
@@ -514,7 +541,7 @@ static bool LoadPluginDllInternal(const std::wstring& wpath, const std::string& 
     }
     Profiler::End("Plugin(LoadLibraryExW)", profLoad, ModScan::WideToNarrow(wpath).c_str());
     if (!hPlugin) {
-        Logger::Log("LoadPlugin failed: %s err=%lu", ModScan::WideToNarrow(wpath).c_str(), GetLastError());
+        Logger::Error("LoadPlugin failed: %s err=%lu", ModScan::WideToNarrow(wpath).c_str(), GetLastError());
         return false;
     }
 
@@ -536,7 +563,7 @@ static bool LoadPluginDllInternal(const std::wstring& wpath, const std::string& 
     using PluginKindFn = uint64_t(*)();
     auto kindFn = reinterpret_cast<PluginKindFn>(GetProcAddress(hPlugin, "Civ6PluginKind"));
     if (!kindFn) {
-        Logger::Log("Plugin rejected: 缺 Civ6PluginKind 导出（必须用带类别门禁的 HookAPI.h 重编）: %s",
+        Logger::Error("Plugin rejected: 缺 Civ6PluginKind 导出（必须用带类别门禁的 HookAPI.h 重编）: %s",
             ModScan::WideToNarrow(wpath).c_str());
         if (ownsRef) FreeLibrary(hPlugin);
         return false;
@@ -544,7 +571,7 @@ static bool LoadPluginDllInternal(const std::wstring& wpath, const std::string& 
     uint64_t kindInfo = 0;
     DWORD kindCrash = 0;
     if (!CallPluginKindSafe(kindFn, &kindInfo, &kindCrash)) {
-        Logger::Log("Plugin rejected: Civ6PluginKind crashed code=0x%08X: %s",
+        Logger::Error("Plugin rejected: Civ6PluginKind crashed code=0x%08X: %s",
             kindCrash, ModScan::WideToNarrow(wpath).c_str());
         if (ownsRef) FreeLibrary(hPlugin);
         return false;
@@ -553,7 +580,7 @@ static bool LoadPluginDllInternal(const std::wstring& wpath, const std::string& 
     const uint32_t declaredApi = static_cast<uint32_t>(kindInfo >> 32);   // 仅日志/诊断
     LoaderCore::PluginCategory declaredCategory = LoaderCore::PluginCategory::Global;
     if (!KindToCategory(declaredKind, declaredCategory) || declaredCategory != category) {
-        Logger::Log("Plugin rejected: 类别与安装路径不符 (kind=%u api=%u 路径类别=%s): %s",
+        Logger::Error("Plugin rejected: 类别与安装路径不符 (kind=%u api=%u 路径类别=%s): %s",
             static_cast<unsigned>(declaredKind), static_cast<unsigned>(declaredApi),
             PluginDomain::CategoryNameForLog(category), ModScan::WideToNarrow(wpath).c_str());
         if (ownsRef) FreeLibrary(hPlugin);
@@ -621,7 +648,7 @@ static bool LoadPluginDllInternal(const std::wstring& wpath, const std::string& 
         // 以及阶段 B 全量扫描反复重试同一次失败（条目留在 g_plugins，按路径去重拦住重试）。
         // 两条来源分开记日志：崩溃（执行中异常）与 OnLoad 明确返回 0。
         if (onLoadResult.crashed) {
-            Logger::Log("Plugin quarantined after OnLoad failure: %s", narrow.c_str());
+            Logger::Error("Plugin quarantined after OnLoad failure: %s", narrow.c_str());
         } else {
             Logger::Log("Plugin quarantined: OnLoad returned 0 (initialization declined): %s",
                 narrow.c_str());
@@ -891,7 +918,7 @@ bool LoaderCore::InitializeGameCorePhase() {
         return false;
     }
     if (!AttachGameCore(gm)) {
-        Logger::Log("InitializeGameCorePhase: AttachGameCore failed");
+        Logger::Error("InitializeGameCorePhase: AttachGameCore failed");
         return false;
     }
     // 阶段 B 固定顺序：AttachGameCore（映像登记 + pdata 表 + 作用域记账）→ 共享脚本钩重装
@@ -922,6 +949,9 @@ void LoaderCore::ResetForReload() {
     lock_guard<std::recursive_mutex> transitionLock(g_gameCoreTransitionMutex);
     unique_lock<std::recursive_mutex> lifecycleLock(g_pluginLifecycleMutex);
     ScriptBridge::SetGameCorePhaseReady(false);
+    // 内建 effect 的工厂挂在即将销毁的 GameCore 注册表里，缓存地址全部失效。
+    EffectRegistry::ResetForReload();
+    RequirementRegistry::ResetForReload();
     // 先进入 teardown 窗口（InstallHook/Patch 对旧映像的目标从此被拒绝）。
     HookImageInfo current{ sizeof(HookImageInfo) };
     const HookImageId currentId = ImageAddress::LoadedGameCore();
@@ -973,14 +1003,3 @@ void LoaderCore::ResetForReload() {
 //   2) （capture 清理 / GameCore 插件卸载之后）
 //      HookEngine::RemoveGameCoreDomainSiteRecords()：按地址物理摘除 MinHook 记录（释放跳板）。
 // 为什么第 1 步必须先于 GameCore 插件 FreeLibrary：入口字节还原之后就不会再有新调用
-// 进入插件 detour；反过来先 FreeLibrary 就会留下「入口仍跳向已释放插件代码」的窗口。
-// 覆盖面：GameCore 域内【全部已挂钩站点】——Loader 共享钩（ScriptData / ForUI /
-// PushMethods）与插件 detour 一视同仁，且不看 owner。不在此收掉的话，新映像未打补丁、
-// 钩子永久失效，PushMethods 槽位还会按重载次数泄漏（上限 16 个）。
-// exe / 常驻模块域站点不受影响。共享脚本钩由 EnsureScriptHooksInstalled 在新 GameCore
-// attach 后按【当次】仍存在的注册项重新装钩。
-
-
-// teardown 窗口的清零点：由 LoaderHooks 的两个 detour 在引擎原函数返回之后调用。
-// 见 §2.3 第 9 步：窗口必须在引擎 LoadDLL/UnloadDLL 真正换映像之后才失效。
-

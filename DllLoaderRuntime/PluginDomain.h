@@ -23,6 +23,9 @@ namespace PluginDomain {
 struct CallerPluginInfo {
     std::wstring ownerId;
     LoaderCore::PluginCategory category = LoaderCore::PluginCategory::Global;
+    // 短名（DLL 文件名去掉扩展名），只用于日志前缀。
+    // 空表示查不到 —— 调用方应退化成不带前缀。
+    std::string displayName;
 };
 
 // 按代码地址反查它属于哪个插件（先 GetModuleHandleExW 取模块，再查表）。

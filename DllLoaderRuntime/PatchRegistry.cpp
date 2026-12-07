@@ -179,7 +179,7 @@ bool WriteBytes(void* target, const void* src, size_t len) {
     std::vector<SavedProtection> saved;
     if (!MakeWritableRecording(target, len, saved)) {
         RestoreProtections(saved);         // 部分成功也要恢复，别留下可写/可执行的页
-        Logger::Log("PatchRegistry: protect failed target=%p len=%zu err=%lu",
+        Logger::Error("PatchRegistry: protect failed target=%p len=%zu err=%lu",
             target, len, GetLastError());
         return false;
     }
@@ -193,7 +193,7 @@ bool WriteBytes(void* target, const void* src, size_t len) {
 
 bool Apply(void* target, const void* bytes, size_t len, const wchar_t* owner) {
     if (!target || !bytes || len == 0) {
-        Logger::Log("PatchRegistry::Apply: invalid args target=%p len=%zu", target, len);
+        Logger::Error("PatchRegistry::Apply: invalid args target=%p len=%zu", target, len);
         return false;
     }
     if (len > kMaxPatchBytes) {
@@ -220,7 +220,7 @@ bool Apply(void* target, const void* bytes, size_t len, const wchar_t* owner) {
     // （站点创建在 MinHook 内取 Patch 临界区），反向没有路径，不会死锁。
     std::lock_guard<std::mutex> hookLock(Runtime::MinHookMutex());
     if (HookEngine::OverlapsHookPrologueLocked(target, len)) {
-        Logger::Log("PatchRegistry::Apply: target %p len=%zu overlaps a hooked prologue; "
+        Logger::Error("PatchRegistry::Apply: target %p len=%zu overlaps a hooked prologue; "
                     "refusing (unhook it first)", target, len);
         return false;
     }
@@ -257,7 +257,7 @@ bool Apply(void* target, const void* bytes, size_t len, const wchar_t* owner) {
             uintptr_t otherEnd = 0;
             if (RangeEnd(otherBegin, kv.second.Extent(), otherEnd) &&
                     RangesOverlap(claimBegin, targetEnd, otherBegin, otherEnd)) {
-                Logger::Log("PatchRegistry::Apply: range overlap target=%p len=%zu claimed=[%p,%p) existing=%p extent=%zu",
+                Logger::Error("PatchRegistry::Apply: range overlap target=%p len=%zu claimed=[%p,%p) existing=%p extent=%zu",
                     target, len, reinterpret_cast<void*>(claimBegin),
                     reinterpret_cast<void*>(targetEnd), kv.first, kv.second.Extent());
                 return false;
@@ -348,7 +348,7 @@ bool RevertOwned(void* target, const wchar_t* owner) {
     // 先复制再写：下面 pop_back 会让 src 指向已释放的缓冲。
     std::vector<uint8_t> original = it->second.levels.back().original;
     if (!WriteBytes(target, original.data(), original.size())) {
-        Logger::Log("PatchRegistry::RevertOwned: protect failed target=%p err=%lu",
+        Logger::Error("PatchRegistry::RevertOwned: protect failed target=%p err=%lu",
                     target, GetLastError());
         return false;
     }
