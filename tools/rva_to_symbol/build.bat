@@ -46,6 +46,20 @@ if errorlevel 1 (
     exit /b 1
 )
 
+rem Matched-RVA set (drives the "this RVA may not survive a version change" hint).
+rem Input is the TSV produced by buildcalc match --dump. If it is missing the
+rem step is skipped and only the hint is lost; symbol lookups keep working.
+set GENM=%REPO%\tools\gen_matched.py
+if exist "%GENM%" (
+    echo == [1b/3] generate matched-RVA sets
+    if "%~1"=="" (
+        python "%GENM%"
+    ) else (
+        python "%GENM%" %*
+    )
+    if errorlevel 1 echo [WARN] gen_matched.py failed - matched-set hints disabled
+)
+
 rem check-only / single-image rebuild: do not compile and copy
 if not "%~1"=="" (
     echo.
