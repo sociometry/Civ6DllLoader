@@ -2,7 +2,7 @@
 
 > 中文 | [English](FEATURE_CATALOG.en.md)
 
-一页看清 loader 对外提供哪些能力：**插件 API**（`HookAPI` 的 80 个入口）与 **UI 注入**（主菜单界面）。
+一页看清 loader 对外提供哪些能力：**插件 API**（`HookAPI` 的 82 个入口）与 **UI 注入**（主菜单界面）。
 
 - 权威来源：入口清单在 [`common/HookAPI.h`](../common/HookAPI.h) 的 `HOOK_API_LIST`（X-macro，唯一来源）。
 - 用法与示例：插件侧请对照 [Plugin Development Guide](https://github.com/sociometry/Civ6DllMods/blob/main/docs/PLUGIN_GUIDE.md)（§6 讲 API、§7 讲 UI 注入）。
@@ -22,7 +22,8 @@
 | 事件总线 | 2 | GameCore | 注册并触发自定义 GameEvent |
 | 本地化 | 7 | 两者 | 查 LOC key、拼参数、转 UTF-8 |
 | 工具与诊断 | 7 | 两者 | 日志、哈希、符号库状态、调试开关、玩家对象 |
-| **合计** | **80** | | |
+| Modifier / Requirement 注册 | 2 | GameCore | 向引擎注册 ModifierEffect 与 Requirement |
+| **合计** | **82** | | |
 | **UI 注入** | 1 套机制 | 无需插件 | `FrontEndUI_*.xml` + `.lua` 免编译挂主菜单 |
 
 > 类别说明：**两者** = `kCommon`，Global 与 GameCore 都可用；**GameCore** = 仅 `CIV6_PLUGIN_GAMECORE` 编译可见；**Global** = 仅 `CIV6_PLUGIN_GLOBAL` 编译可见。
@@ -37,8 +38,8 @@
 | --- | --- | --- | --- |
 | `IsImageLoaded` | `bool(HookImageId image)` | 两者 | 目标映像是否已加载 |
 | `GetImageInfo` | `bool(HookImageId image, HookImageInfo* outInfo)` | 两者 | 取基址 / 映像大小 |
-| `ResolveByRva` | `void*(HookImageId image, uintptr_t rva, size_t span)` | 两者 | RVA 解析，走 `SymbolMatch` 跨版本矫正 |
-| `ResolveByRvaEx` | `void*(image, rva, span, HookImageSection section)` | 两者 | 同上，可限定段；**不**做 pdata 矫正 |
+| `ResolveByRva` | `void*(HookImageId image, uintptr_t rva)` | 两者 | RVA 解析，走 `SymbolMatch` 跨版本矫正 |
+| `ResolveByRvaEx` | `void*(image, rva, HookImageSection section)` | 两者 | 同上，可限定段；**不**做 pdata 矫正 |
 | `ResolveByName` | `void*(HookImageId image, const char* name)` | 两者 | 按符号名（demangled / mangled 均可）解析 |
 | `ResolveByPattern` | `void*(image, const char* pattern, HookImageSection section, uint32_t index)` | 两者 | AOB 特征码搜索，`??` 通配，`index` 从 1 起 |
 | `ResolveByVTable` | `void*(image, const char* vtableSymbol, uint32_t index)` | 两者 | 按 vtable 名 + 槽序号（0 起）取虚函数 |
@@ -140,9 +141,9 @@
 
 ---
 
-## 5. 脚本环境注册与 Lua 对象扩展（4）
+## 5. 扩展点注册：脚本环境 / Lua 对象 / Effect / Requirement（6）
 
-前三个入口往不同 Lua 环境注入全局模块，只差「挂到哪个环境、何时执行」；`PushLuaMethods` 则是给引擎已有的 Lua 对象挂方法。
+前三个入口往不同 Lua 环境注入全局模块，只差「挂到哪个环境、何时执行」；`PushLuaMethods` 则是给引擎已有的 Lua 对象挂方法；最后两个向引擎的 effect / requirement 注册表登记。
 
 | 入口 | 签名 | 类别 | 挂到哪 | 生命周期 |
 | --- | --- | --- | --- | --- |
@@ -150,6 +151,8 @@
 | `RegisterGameCoreScriptForGamePlay` | `void(ScriptGlobalsFn fn)` | **GameCore 专属** | GameCore 的 gameplay Lua | 每局重建，退局失效 |
 | `RegisterGameCoreScriptForUI` | `void(ScriptGlobalsFn fn)` | **GameCore 专属** | GameCore 的 UI 脚本 Lua | 同上（与 gameplay 不是同一个 state） |
 | `PushLuaMethods` | `HookApiPushMethodsResult(const char* pushMethodsSymbol, int sigType, const LuaMethodInfo* methods, uint32_t count)` | **GameCore 专属** | 给引擎已有的 C++ Lua 对象批量挂方法（如 `IUnit`、`IQuestsManager`） | 随对局重建，需在每局的 `OnLoad` 重新挂 |
+| `RegisterModifierEffect` | `bool(const ModifierEffectDesc* desc)` | **GameCore 专属** | 引擎 ModifierEffect 注册表（Apply/Remove 由插件实现） | GameCore attach 后即可注册；同名重复注册幂等 |
+| `RegisterRequirement` | `bool(const RequirementDesc* desc)` | **GameCore 专属** | 引擎 RequirementLibrary | 必须在 `OnLoad` 注册（Library 构造时对工厂拍哈希快照） |
 
 **选型**：常驻功能用 `RegisterGlobalScript`；只在对局内生效的功能用 GameCore 那几个。回调里请**每次往传入的 L 挂**，不要缓存第一次的 `L`。
 

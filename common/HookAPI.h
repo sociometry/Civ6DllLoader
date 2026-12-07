@@ -713,7 +713,7 @@ inline constexpr uint32_t CIV6_HOOK_API_ENTRY_COUNT =
 #undef X
     ;
 
-// 解析入口：把 ctx 里的 80 个名字逐个查回来，填满本模块私有的表，返回它。
+// 解析入口：把 ctx 里的 82 个名字逐个查回来，填满本模块私有的表，返回它。
 // 查不到的名字置 nullptr（绝不会是野指针），插件用 HookAPI_RequireAll 声明真正依赖的项。
 //
 // 【不提供全局 api 指针】本可以在这里放一个 `inline HookAPI* api` 让插件连声明都省掉，

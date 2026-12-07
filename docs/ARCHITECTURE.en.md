@@ -2,7 +2,7 @@
 
 > English | [中文](ARCHITECTURE.md)
 
-- Applicable version: pre-release `1.1.0` (`common/LoaderVersion.h`), plugin ABI `CIV6_HOOK_API_VERSION = 1`.
+- Applicable version: pre-release `1.5.4` (`common/LoaderVersion.h`), plugin ABI `CIV6_HOOK_API_VERSION = 1`.
 - This document is the **sole authoritative architecture description**.
 - Convention: this document locates things by `file` / `file:function name` and avoids hard-coding line numbers wherever possible (line numbers drift as the code changes).
 - **⚠️ marker = key caveats and design constraints**: covers lifecycle boundaries, cross-platform struct layout differences, and hard constraints on cross-thread calls.
@@ -87,7 +87,7 @@ Key file index (the entry point for reading the code):
 | `DllLoader/ShellBootstrap.cpp` | Shell-side re-installation (first install; the runtime self-update lives in `LoaderUpdate.cpp`) |
 | `tools/container.py` | Symbol DB pipeline (the only entry point, including AOB generation/verification) |
 
-> Suggested source reading order: `HookLoaderApi.cpp` (see who owns each of the 80 pointers in the ABI table) → `PluginRegistry.cpp` (lifecycle)
+> Suggested source reading order: `HookLoaderApi.cpp` (see who owns each of the 82 pointers in the ABI table) → `PluginRegistry.cpp` (lifecycle)
 > → `HookEngine.cpp` (hooking) → `ScriptBridge.cpp` (script surface). For each module's ownership state and facades, read the top
 > comments of the respective headers (the former `docs/REFACTOR_PLAN.md` has been merged into this document and no longer exists separately).
 
@@ -200,7 +200,7 @@ Three independent installation/migration paths, plus one self-update:
   the old two-step rename + rollback on failure) → on failure it rolls back and the current installation stays unchanged;
 - After the swap, this session **still uses the old version in memory**, and a restart is required for it to take effect (the log writes `update applied ... (restart to take effect)`).
 
-Version numbers and protocol constants are in `common/LoaderProtocol.h` + `common/LoaderVersion.h` (`1.1.0`, RC resource id 105).
+Version numbers and protocol constants are in `common/LoaderProtocol.h` + `common/LoaderVersion.h` (`1.5.4`, RC resource id 105).
 The candidate version number obtained by the thin shell also comes from the same RC resource — **the installer does not execute the candidate DLL's `DllMain`/TLS/exports**, it only reads the resource.
 
 Candidates are **not filtered by the Mod enabled set** (`FilterByEnabledMods` is not called in `ModScan::FindRuntimeCandidates`):
@@ -667,7 +667,7 @@ Three components:
   This structure never crosses a module boundary, each plugin uses only its own copy; the `sizeof` of the two plugin kinds differs
   (GameCore has 7 more members), which is not a problem.
 
-- **`HOOK_API_LIST`** (`common/HookAPI.h`) — the single source of the 80 entries, in X-macro form,
+- **`HOOK_API_LIST`** (`common/HookAPI.h`) — the single source of the 82 entries, in X-macro form,
   columns = `X(entryName, returnType, params, category)`. It generates: struct members, the entry count
   `CIV6_HOOK_API_ENTRY_COUNT`, the Loader-side name lookup, and the plugin-side resolution code. Adding an entry = adding one line to the list.
 
@@ -676,7 +676,7 @@ Three components:
 as `structSize`, and `1 < sizeof(HookContext)` immediately rejects; the reverse direction likewise. Both directions exit before calling any function
 pointer.
 
-**The Loader-side `g_hookApi`** is a `const HookAPI` (`.rdata`, read-only), position-initialized with 80 items,
+**The Loader-side `g_hookApi`** is a `const HookAPI` (`.rdata`, read-only), position-initialized with 82 items,
 used inside the Loader and serving as the address source for `Query`. Its shape is nailed down by two `static_assert`s
 (`sizeof(HookAPI)` and the offset of the last member must agree with `CIV6_HOOK_API_ENTRY_COUNT`),
 and at startup `VerifyHookApiTableProtection` scans once more for empty items (omitting an item in aggregate initialization only silently zero-fills it,
@@ -726,12 +726,12 @@ These three layers only cover **the interface surface and identity**; "whether t
 
 ## 4. Plugin Interfaces (Full HookAPI Table)
 
-80 entries, divided into four categories by "who can use them and what restrictions apply". The list is `HOOK_API_LIST` in `common/HookAPI.h`,
+82 entries, divided into four categories by "who can use them and what restrictions apply". The list is `HOOK_API_LIST` in `common/HookAPI.h`,
 and both the struct and the counts are generated from it.
 
-> Count check: **9** (address-resolution/byte-modification entries gated by target address domain) + **7** (GameCore-specific)
-> + **45** (Lua primitives) + **18** (others, among which `RegisterGlobalScript` is visible only to Global) = **80**.
-> Of these 80, 1 (`RegisterGlobalScript`) has its visibility noted separately only inside §4.4, and does not form a category of its own.
+> Count check: **9** (address-resolution/byte-modification entries gated by target address domain) + **8** (GameCore-specific)
+> + **45** (Lua primitives) + **20** (others, among which `RegisterGlobalScript` is visible only to Global) = **82**.
+> Of these 82, 1 (`RegisterGlobalScript`) has its visibility noted separately only inside §4.4, and does not form a category of its own.
 
 ### 4.1 Common to Both Domains, but Gated by "Target Address Domain" (9)
 
@@ -762,14 +762,15 @@ Other arbitrations **parallel** to the domain gate (order in §5.5): page attrib
 (`PatchRegistry::OverlapsRegistered`), hook installation prologue window arbitration (`OverlapsHookPrologue`), teardown window
 (`TargetInTearingDownGameCore`).
 
-### 4.2 GameCore-Specific (6, three-layer restriction of compile time + load time + run time)
+### 4.2 GameCore-Specific (8, three-layer restriction of compile time + load time + run time)
 
 `GetPlayer`, `RegisterGameEvent`, `TriggerGameEvent`, `RegisterGameCoreScriptForGamePlay`,
-`RegisterGameCoreScriptForUI`, `PushLuaMethods`.
+`RegisterGameCoreScriptForUI`, `PushLuaMethods`, `RegisterModifierEffect`, `RegisterRequirement`.
 
 Why specific: `GetPlayer` resolves the `GameCore::Context::Globals::EditPlayer` symbol (the function name on the engine side is
-`EditPlayer`, and the interface name only expresses "get the player object"); the other six operate on
-**gamecore's script environment** (putting closures into Lua tables, registering script globals, events). It makes no sense for Global plugins to use them:
+`EditPlayer`, and the interface name only expresses "get the player object"); the other seven operate on
+**gamecore's script environment or engine registries** (putting closures into Lua tables, registering script globals, events, ModifierEffect,
+Requirement). It makes no sense for Global plugins to use them:
 before a match there is no object to get, and during a match they should not hold references into the GameCore domain either.
 
 ### 4.3 Lua Primitives (45) — Not GameCore-Specific
@@ -789,7 +790,7 @@ Table traversal relies on `LuaNext` (`hksi_lua_next`): `LuaObjLen` only gives th
 `LuaNext` fully implements the stack contract of Lua 5.1 `lua_next` (pushes nil on the first round, pops the value itself each round, and the key is popped once traversal ends).
 It lets plugin-side C++ traverse hash tables directly, without borrowing a round-trip through a piece of Lua code.
 
-### 4.4 Others (18, among which `RegisterGlobalScript` is visible only to Global)
+### 4.4 Others (20, among which `RegisterGlobalScript` is visible only to Global)
 
 - Messaging: `BroadcastMessage` / `RegisterMessageHandler` / `SendMessageTo` (§6.2);
 - `Log`, image metadata `IsImageLoaded` / `GetImageInfo`;
@@ -1373,7 +1374,7 @@ The panel has an "Uninstall Loader" button; uninstalling means renaming the file
   Base/XP1 rules, they are never triggered at runtime);
 - the exe is auto-identified by file name on first query (`CivilizationVI.exe` / `CivilizationVI_DX12.exe`);
 - GameCore is registered explicitly by the lifetime code: `AttachGameCore(HMODULE)` / `DetachGameCore()` / `LoadedGameCore()`;
-- `Contains(image, addr)` / `GetInfo(image, out)` (id/base/sizeOfImage) / `ResolveByRva(image, rva, span)`.
+- `Contains(image, addr)` / `GetInfo(image, out)` (id/base/sizeOfImage) / `ResolveByRva(image, rva)`.
 
 "GameCore is a short-lived domain" is the foundation of the whole design: it is attached when a match starts and detached when the match ends
 (the engine's `UnloadDLL`), so addresses may change at any time; whereas addresses of the exe / resident modules are stable for the process lifetime.

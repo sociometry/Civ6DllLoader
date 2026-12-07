@@ -290,7 +290,6 @@ vtable 后、final 各打一次。把 `kProbe` 换成要查的 old_rva。
 
 - `SymbolMatch.cpp` 里的 `traceOne` 与四处调用（调试用，提交前删）
 - `_tmp/` 下的一次性脚本（`verify133.py` / `cmp.py` / `sizemism.py` / `holder.py` 等）
-- `tools/_match_offline_tmp.py`（恢复出来的老 Python 工具，用完即删）
 - `%TEMP%/civ6_dump.flag`（调试标志，删掉才不写 dump）
 
 ---

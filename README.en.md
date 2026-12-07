@@ -6,7 +6,7 @@ A native C++ plugin loader for Civilization VI: a thin shell (first-run installe
 
 This repository contains **loader infrastructure only**. Plugin examples live in a separate repo (`Civ6DllLoader-Examples`).
 
-> **[Feature catalog (API + UI injection)](docs/FEATURE_CATALOG.en.md)** — all 80 HookAPI entries grouped by purpose, plus how to mount main-menu UI without compiling anything, and what the loader cannot do.
+> **[Feature catalog (API + UI injection)](docs/FEATURE_CATALOG.en.md)** — all 82 HookAPI entries grouped by purpose, plus how to mount main-menu UI without compiling anything, and what the loader cannot do.
 
 ## How it works
 

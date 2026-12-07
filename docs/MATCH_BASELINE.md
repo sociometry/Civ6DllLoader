@@ -108,6 +108,8 @@ move 进 `ContextState` 后，`BuildNewTable` 从未搬回全局，四个阶段�
 
 ## 当前输入下的实盘基准（2026-12-03）
 
+> 采集于 loader 1.5.3。1.5.4 修正了五处匹配判据（caller-side 尺寸门等），下表数字**尚未按 1.5.4 重测**。
+
 旧容器 + 当前 exe（DX11 0x36D2000/0x6AF3BD12、DX12 0xFE23000/0x6AF3D91D、
 GameCore 0xC60000/0x6AF3BCB5），loader 1.5.3，三个映像一次建完：
 
@@ -152,8 +154,8 @@ call 计数（1 起），运行时若按字节找 `0xE8`，会把 `lea` 的 disp
 也算成一条 call，序号从这里整体错位（实测 `operator<<` 被推成 `operator>>`）。
 镜像与 loader 都已改成 HDE。
 
-> 复现方式已换成 `buildcalc match <旧映像> <新映像> <旧容器.xp> [imageId]`（与运行时同源、
-> 逐阶段数字对齐）。早期还有一个 Python 版 `match_offline.py`，已被删除（与镜像逻辑漂移后无法维护）。
+> 复现方式：`buildcalc match <旧映像> <新映像> <旧容器.xp> [imageId]`（与运行时同源、
+> 逐阶段数字对齐）。
 
 ### 一处口径不一致（已修正）
 
@@ -426,18 +428,19 @@ lua 那族 `long`/`long long`）。
 ## 九、复现
 
 ```bash
-# 构建分析器（一次）
+# 构建分析器（一次；产物放 _tmp/，不覆盖仓库里的 tools/buildcalc.exe）
+mkdir _tmp
 cmd /c E:/VisualStudio/Products/VC/Auxiliary/Build/vcvarsall.bat x64 \& \
-  cl /nologo /O2 /EHsc /std:c++17 /utf-8 /Fe:tools/buildcalc_new.exe tools/buildcalc.cpp \
+  cl /nologo /O2 /EHsc /std:c++17 /utf-8 /Fe:_tmp/buildcalc.exe tools/buildcalc.cpp \
   DllLoaderRuntime/NormHash.cpp third_party/hde/hde64.c third_party/lzma/LzmaDec.c /link /SUBSYSTEM:CONSOLE
 
 # DX11 / DX12 / GameCore 三个模块（imageId: 1 / 2 / 5）
 # 容器用 DllLoaderRuntime/Civ6DllLoader.symdb.bin.xp（container.py build 产出）
-tools/buildcalc_new.exe match tools/materials_old/images/CivilizationVI_old.exe \
+_tmp/buildcalc.exe match tools/materials_old/images/CivilizationVI_old.exe \
   ".../Win64Steam/CivilizationVI.exe" DllLoaderRuntime/Civ6DllLoader.symdb.bin.xp 1 --dump _tmp/map_dx11.tsv
-tools/buildcalc_new.exe match tools/materials_old/images/CivilizationVI_DX12_old.exe \
+_tmp/buildcalc.exe match tools/materials_old/images/CivilizationVI_DX12_old.exe \
   ".../Win64Steam/CivilizationVI_DX12.exe" DllLoaderRuntime/Civ6DllLoader.symdb.bin.xp 2 --dump _tmp/map_dx12.tsv
-tools/buildcalc_new.exe match tools/materials_old/images/GameCore_old.dll \
+_tmp/buildcalc.exe match tools/materials_old/images/GameCore_old.dll \
   ".../DLC/Expansion2/Binaries/Win64/GameCore_XP2_FinalRelease.dll" \
   DllLoaderRuntime/Civ6DllLoader.symdb.bin.xp 5 --dump _tmp/map_gc.tsv
 

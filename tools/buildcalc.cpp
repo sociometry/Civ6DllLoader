@@ -794,7 +794,7 @@ int Run(int argc, char** argv) {
 
 namespace headhash {
 
-// headhash 模式：批量算函数头归一化哈希（原 normhash_helper，已并入本工具）。
+// headhash 模式：批量算函数头归一化哈希。
 //   输入:  <I dataFloor><I imageSize> + n × { <I len><I rva><I funcBegin><I funcEnd> + bytes[len] }
 //   输出: 每行一个 16 位大写十六进制
 // len 上限 64（函数头窗口），超了就是输入坏了。

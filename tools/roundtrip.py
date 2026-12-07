@@ -98,7 +98,7 @@ def main():
     ap.add_argument("--module", default="gamecore", choices=list(MODULES), help="模块")
     ap.add_argument("--buildcalc", default=os.path.join(HERE, "buildcalc.exe"),
                     help="容器构建 helper")
-    ap.add_argument("--matcher", default=os.path.join(HERE, "buildcalc_new.exe"),
+    ap.add_argument("--matcher", default=os.path.join(HERE, "buildcalc.exe"),
                     help="匹配器（matchmode 编出来的）")
     ap.add_argument("--rev-container", default=None, help="反向容器路径（默认 _tmp/roundtrip_<模块>.xp）")
     ap.add_argument("--refresh", action="store_true", help="强制重建反向容器")

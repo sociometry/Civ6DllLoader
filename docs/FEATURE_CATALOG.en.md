@@ -2,7 +2,7 @@
 
 > English | [中文](FEATURE_CATALOG.md)
 
-Everything the loader exposes, on one page: the **plugin API** (80 `HookAPI` entries) and **UI injection** (main-menu screens).
+Everything the loader exposes, on one page: the **plugin API** (82 `HookAPI` entries) and **UI injection** (main-menu screens).
 
 - Authoritative source: the entry list is `HOOK_API_LIST` in [`common/HookAPI.h`](../common/HookAPI.h) (X-macro, single source of truth).
 - Usage and examples: plugin authors should follow the [Plugin Development Guide](https://github.com/sociometry/Civ6DllMods/blob/main/docs/PLUGIN_GUIDE.md) (§6 covers the API, §7 covers UI injection).
@@ -22,7 +22,8 @@ Everything the loader exposes, on one page: the **plugin API** (80 `HookAPI` ent
 | Event bus | 2 | GameCore | Register and fire custom GameEvents |
 | Localization | 7 | both | Resolve LOC keys, push arguments, convert to UTF-8 |
 | Utilities and diagnostics | 7 | both | Logging, hashing, symbol-DB state, debug switch, player object |
-| **Total** | **80** | | |
+| Modifier / Requirement registration | 2 | GameCore | Register ModifierEffect and Requirement with the engine |
+| **Total** | **82** | | |
 | **UI injection** | 1 mechanism | no plugin needed | `FrontEndUI_*.xml` + `.lua` mounted into the main menu without compiling |
 
 > Domain legend: **both** = `kCommon`, available to Global and GameCore alike; **GameCore** = only visible when compiling with `CIV6_PLUGIN_GAMECORE`; **Global** = only with `CIV6_PLUGIN_GLOBAL`.
@@ -37,8 +38,8 @@ Locating functions and data inside the game is the prerequisite for every hook a
 | --- | --- | --- | --- |
 | `IsImageLoaded` | `bool(HookImageId image)` | both | Whether the target image is loaded |
 | `GetImageInfo` | `bool(HookImageId image, HookImageInfo* outInfo)` | both | Base address and image size |
-| `ResolveByRva` | `void*(HookImageId image, uintptr_t rva, size_t span)` | both | RVA lookup with `SymbolMatch` cross-version correction |
-| `ResolveByRvaEx` | `void*(image, rva, span, HookImageSection section)` | both | Same, section-scoped; does **not** apply pdata correction |
+| `ResolveByRva` | `void*(HookImageId image, uintptr_t rva)` | both | RVA lookup with `SymbolMatch` cross-version correction |
+| `ResolveByRvaEx` | `void*(image, rva, HookImageSection section)` | both | Same, section-scoped; does **not** apply pdata correction |
 | `ResolveByName` | `void*(HookImageId image, const char* name)` | both | Symbol-name lookup (demangled or mangled) |
 | `ResolveByPattern` | `void*(image, const char* pattern, HookImageSection section, uint32_t index)` | both | AOB signature search, `??` wildcards, `index` is 1-based |
 | `ResolveByVTable` | `void*(image, const char* vtableSymbol, uint32_t index)` | both | Virtual function by vtable name + slot index (0-based) |
@@ -139,9 +140,9 @@ Direct manipulation of `lua_State`. Most are thin wrappers over exports of `Havo
 
 ---
 
-## 5. Script-environment registration and Lua object extension (4)
+## 5. Extension-point registration: script environments / Lua objects / Effect / Requirement (6)
 
-The first three entries mount global modules into different Lua environments and differ only in "which environment" and "when it runs"; `PushLuaMethods` instead attaches methods to an existing engine Lua object.
+The first three entries mount global modules into different Lua environments and differ only in "which environment" and "when it runs"; `PushLuaMethods` attaches methods to an existing engine Lua object; the last two register into the engine's effect / requirement registries.
 
 | Entry | Signature | Domain | Mounts into | Lifetime |
 | --- | --- | --- | --- | --- |
@@ -149,6 +150,8 @@ The first three entries mount global modules into different Lua environments and
 | `RegisterGameCoreScriptForGamePlay` | `void(ScriptGlobalsFn fn)` | **GameCore only** | GameCore's gameplay Lua | Rebuilt per match; gone when the match ends |
 | `RegisterGameCoreScriptForUI` | `void(ScriptGlobalsFn fn)` | **GameCore only** | GameCore's UI-script Lua | Same as above (a different state from gameplay) |
 | `PushLuaMethods` | `HookApiPushMethodsResult(const char* pushMethodsSymbol, int sigType, const LuaMethodInfo* methods, uint32_t count)` | **GameCore only** | Batch-attach methods to engine C++ Lua objects such as `IUnit` or `IQuestsManager` | Rebuilt per match; re-attach in each match's `OnLoad` |
+| `RegisterModifierEffect` | `bool(const ModifierEffectDesc* desc)` | **GameCore only** | Engine ModifierEffect registry (Apply/Remove implemented by the plugin) | Available after GameCore attach; same-name re-registration is idempotent |
+| `RegisterRequirement` | `bool(const RequirementDesc* desc)` | **GameCore only** | Engine RequirementLibrary | Must be called in `OnLoad` (the library snapshots its factory hashes at construction) |
 
 **Choosing**: use `RegisterGlobalScript` for resident features; use the GameCore entries for anything that only makes sense inside a match. In the callback, **always mount into the `L` you were given** — never cache the first `L`.
 

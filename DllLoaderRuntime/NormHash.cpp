@@ -98,7 +98,7 @@ size_t NormalizeInstructionsFull(uint8_t* buf, size_t n, uint32_t codeRva, const
                 // 其余是寄存器相对偏移，只有大到越过数据段下界才可能是全局地址。
                 int32_t disp = 0;
                 std::memcpy(&disp, buf + off + dispOff, 4);
-                // 与 aobgen/aobmeta_helper 的 BuildMask 对齐：只按 disp 数值判断，
+                // 与 aobgen 的 BuildMask 对齐：只按 disp 数值判断，
                 // 不对 SIB 绝对寻址特殊处理（反例 mov rax, gs:[0x58]，disp=0x58 必须保留）。
                 if (disp >= 0 && static_cast<uint32_t>(disp) >= ctx->dataFloor) {
                     Wipe(buf, n, off + dispOff, 4);

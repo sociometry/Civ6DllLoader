@@ -2,7 +2,7 @@
 
 > 中文 | [English](ARCHITECTURE.en.md)
 
-- 适用版本：预发布 `1.1.0`（`common/LoaderVersion.h`），插件 ABI `CIV6_HOOK_API_VERSION = 1`。
+- 适用版本：预发布 `1.5.4`（`common/LoaderVersion.h`），插件 ABI `CIV6_HOOK_API_VERSION = 1`。
 - 这份文档是**唯一权威的架构说明**。
 - 约定：本文用 `file` / `file:函数名` 定位，尽量不写死行号（行号会随改动漂移）。
 - **⚠️ 标记 = 关键注意事项与设计约束**：包含生命周期边界、跨平台结构体布局差异以及跨线程调用的硬性约束。
@@ -90,7 +90,7 @@
 | `DllLoader/ShellBootstrap.cpp` | 薄壳侧的补装（首次安装；运行时自更新在 `LoaderUpdate.cpp`） |
 | `tools/container.py` | 符号库流水线（唯一入口，含 AOB 生成/核对） |
 
-> 读源码的顺序建议：`HookLoaderApi.cpp`（看 ABI 表的 80 个指针各归谁）→ `PluginRegistry.cpp`（生命周期）
+> 读源码的顺序建议：`HookLoaderApi.cpp`（看 ABI 表的 82 个指针各归谁）→ `PluginRegistry.cpp`（生命周期）
 > → `HookEngine.cpp`（挂钩）→ `ScriptBridge.cpp`（脚本面）。各模块的归属状态与门面直接看各头文件
 > 顶部注释（原 `docs/REFACTOR_PLAN.md` 已并入本文，不再单独存在）。
 
@@ -209,7 +209,7 @@ EXE 的静态导入表中包含 `winmm.dll`（导入序号 15），Windows 加�
   旧的两步改名 + 失败回滚）→ 失败则回滚，当前安装保持不变；
 - 换完这一会话**仍在用内存里的旧版本**，必须重启才生效（日志写 `update applied ... (restart to take effect)`）。
 
-版本号与协议常量在 `common/LoaderProtocol.h` + `common/LoaderVersion.h`（`1.1.0`、RC 资源 id 105）。
+版本号与协议常量在 `common/LoaderProtocol.h` + `common/LoaderVersion.h`（`1.5.4`、RC 资源 id 105）。
 薄壳拿到的候选版本号也来自同一份 RC 资源——**安装器不执行候选 DLL 的 `DllMain`/TLS/导出**，只读资源。
 
 候选**不按 Mod 启用集过滤**（`ModScan::FindRuntimeCandidates` 中不调用 `FilterByEnabledMods`）：
@@ -678,7 +678,7 @@ GameCore（每局真卸载 + 只能动 GameCore 映像）。
   该结构体从不跨越模块边界，每个插件只用自己那一份；两类插件的 `sizeof` 不同
   （GameCore 多 7 个成员），这不构成问题。
 
-- **`HOOK_API_LIST`**（`common/HookAPI.h`）——80 个入口的唯一来源，X-macro 形式，
+- **`HOOK_API_LIST`**（`common/HookAPI.h`）——82 个入口的唯一来源，X-macro 形式，
   列 = `X(entryName, returnType, params, category)`。由它生成：结构体成员、入口计数
   `CIV6_HOOK_API_ENTRY_COUNT`、Loader 侧的名字查找、插件侧的解析代码。加一个入口 = 清单加一行。
 
@@ -687,7 +687,7 @@ GameCore（每局真卸载 + 只能动 GameCore 映像）。
 读成 `structSize`，`1 < sizeof(HookContext)` 直接判否；反向亦然。两个方向都在调用任何函数
 指针之前退出。
 
-**Loader 侧的 `g_hookApi`** 是 `const HookAPI`（`.rdata`，只读），80 项位置初始化，
+**Loader 侧的 `g_hookApi`** 是 `const HookAPI`（`.rdata`，只读），82 项位置初始化，
 供 Loader 内部使用并作为 `Query` 的地址来源。它的形状由两条 `static_assert` 钉死
 （`sizeof(HookAPI)` 与末尾成员偏移必须与 `CIV6_HOOK_API_ENTRY_COUNT` 吻合），
 启动时 `VerifyHookApiTableProtection` 再扫一遍空项（聚合初始化漏写一项只会静默零填，
@@ -737,12 +737,12 @@ Loader 在 `OnLoad` **之前** `GetProcAddress` 读它、**只判类别**（高 
 
 ## 4. 插件接口（HookAPI 全表）
 
-80 个入口，按"谁能用、受什么限制"分四类。清单在 `common/HookAPI.h` 的 `HOOK_API_LIST`，
+82 个入口，按"谁能用、受什么限制"分四类。清单在 `common/HookAPI.h` 的 `HOOK_API_LIST`，
 结构体与计数都由它生成。
 
-> 数量核对：**9**（按目标地址域设门的取址/改字节入口）+ **7**（GameCore 专属）
-> + **45**（Lua 原语）+ **18**（其它，其中 `RegisterGlobalScript` 仅 Global 可见）= **80**。
-> 这 80 个里有 1 个（`RegisterGlobalScript`）只在 §4.4 内部单独标注可见性，不另立一类。
+> 数量核对：**9**（按目标地址域设门的取址/改字节入口）+ **8**（GameCore 专属）
+> + **45**（Lua 原语）+ **20**（其它，其中 `RegisterGlobalScript` 仅 Global 可见）= **82**。
+> 这 82 个里有 1 个（`RegisterGlobalScript`）只在 §4.4 内部单独标注可见性，不另立一类。
 
 ### 4.1 双域通用，但按"目标地址域"设门（9 个）
 
@@ -773,14 +773,15 @@ Loader 在 `OnLoad` **之前** `GetProcAddress` 读它、**只判类别**（高 
 （`PatchRegistry::OverlapsRegistered`）、装钩前导窗口仲裁（`OverlapsHookPrologue`）、teardown 窗口
 （`TargetInTearingDownGameCore`）。
 
-### 4.2 GameCore 专属（6 个，编译期 + 加载期 + 运行期三层限制）
+### 4.2 GameCore 专属（8 个，编译期 + 加载期 + 运行期三层限制）
 
 `GetPlayer`、`RegisterGameEvent`、`TriggerGameEvent`、`RegisterGameCoreScriptForGamePlay`、
-`RegisterGameCoreScriptForUI`、`PushLuaMethods`。
+`RegisterGameCoreScriptForUI`、`PushLuaMethods`、`RegisterModifierEffect`、`RegisterRequirement`。
 
 为什么专属：`GetPlayer` 解析 `GameCore::Context::Globals::EditPlayer` 符号（引擎侧的函数名就是
-`EditPlayer`，接口名只表达"取玩家对象"）；其余六个操作
-**gamecore 的脚本环境**（往 Lua 表里放闭包、注册脚本全局、事件）。Global 插件用它们没有意义：
+`EditPlayer`，接口名只表达"取玩家对象"）；其余七个操作
+**gamecore 的脚本环境或引擎注册表**（往 Lua 表里放闭包、注册脚本全局、事件、ModifierEffect、
+Requirement）。Global 插件用它们没有意义：
 对局前拿不到对象，对局中也不该持有 GameCore 域的引用。
 
 ### 4.3 Lua 原语（45 个）——不是 GameCore 专属
@@ -800,7 +801,7 @@ Loader 在 `OnLoad` **之前** `GetProcAddress` 读它、**只判类别**（高 
 `LuaNext` 完整实现了 Lua 5.1 `lua_next` 的栈契约（首轮压 nil、每轮自己弹 value、遍历完 key 被弹走）。
 它让插件侧的 C++ 能直接遍历哈希表，不必再借一段 Lua 代码往返。
 
-### 4.4 其它（18 个，其中 `RegisterGlobalScript` 仅 Global 可见）
+### 4.4 其它（20 个，其中 `RegisterGlobalScript` 仅 Global 可见）
 
 - 消息：`BroadcastMessage` / `RegisterMessageHandler` / `SendMessageTo`（§6.2）；
 - `Log`、映像元数据 `IsImageLoaded` / `GetImageInfo`；
@@ -1341,7 +1342,7 @@ detour 把插件的 C 闭包按 `exposedName` 写进游戏给的那张表；每�
   Base/XP1 规则，运行期也不会被触发）；
 - exe 在首次查询时按文件名自动识别（`CivilizationVI.exe` / `CivilizationVI_DX12.exe`）；
 - GameCore 由生命周期代码显式登记：`AttachGameCore(HMODULE)` / `DetachGameCore()` / `LoadedGameCore()`；
-- `Contains(image, addr)` / `GetInfo(image, out)`（id/base/sizeOfImage）/ `ResolveByRva(image, rva, span)`。
+- `Contains(image, addr)` / `GetInfo(image, out)`（id/base/sizeOfImage）/ `ResolveByRva(image, rva)`。
 
 "GameCore 是短命域"是整套设计的地基：它对局开始 attach、结束（引擎 `UnloadDLL`）就 detach，
 地址随时可能变；而 exe / 常驻模块的地址在进程生命周期内稳定。
