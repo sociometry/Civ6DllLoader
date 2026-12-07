@@ -2,7 +2,7 @@
 
 > English | [中文](ARCHITECTURE.md)
 
-- Applicable version: pre-release `1.5.4` (`common/LoaderVersion.h`), plugin ABI `CIV6_HOOK_API_VERSION = 1`.
+- Applicable version: pre-release `1.5.5` (`common/LoaderVersion.h`), plugin ABI `CIV6_HOOK_API_VERSION = 1`.
 - This document is the **sole authoritative architecture description**.
 - Convention: this document locates things by `file` / `file:function name` and avoids hard-coding line numbers wherever possible (line numbers drift as the code changes).
 - **⚠️ marker = key caveats and design constraints**: covers lifecycle boundaries, cross-platform struct layout differences, and hard constraints on cross-thread calls.
@@ -200,7 +200,7 @@ Three independent installation/migration paths, plus one self-update:
   the old two-step rename + rollback on failure) → on failure it rolls back and the current installation stays unchanged;
 - After the swap, this session **still uses the old version in memory**, and a restart is required for it to take effect (the log writes `update applied ... (restart to take effect)`).
 
-Version numbers and protocol constants are in `common/LoaderProtocol.h` + `common/LoaderVersion.h` (`1.5.4`, RC resource id 105).
+Version numbers and protocol constants are in `common/LoaderProtocol.h` + `common/LoaderVersion.h` (`1.5.5`, RC resource id 105).
 The candidate version number obtained by the thin shell also comes from the same RC resource — **the installer does not execute the candidate DLL's `DllMain`/TLS/exports**, it only reads the resource.
 
 Candidates are **not filtered by the Mod enabled set** (`FilterByEnabledMods` is not called in `ModScan::FindRuntimeCandidates`):

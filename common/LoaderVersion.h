@@ -32,6 +32,15 @@
 // 取参工具 HookRequirementArgumentString 是 header-only inline（不占 ABI 槽，与 Effect 侧
 // 一致）：纯偏移自解析定义的参数 vector，编进插件即可，不经 Loader。
 //
+// 1.5.5：匹配结果的可信度修正（映射表本身可能给出"可读但错误"的地址）：
+//   1) VerifyMappedByAob 失败的条目从 ctx.map 里剔除并置 kUnmatched —— 原先只跳过
+//      flatMap，CorrectRvaLocked 快表未命中回落到表中查找时仍会返回那条未经确认的映射。
+//   2) 新增 SymbolMatch::InvalidateContext：加载映像与 sidecar 不符时真正作废矫正表
+//      （原先只打日志说 "correction disabled"，代码里没有任何禁用动作）。
+//   3) PE 头身份相同但 .pdata 指纹不同时不再判 identical —— 恒等短路会让查询原样返回
+//      旧 RVA，即便函数表已经变了，而且连字节确认都不会走。
+// 插件侧随之把取址收敛到 RVA/符号（AOB 只留数据槽），并要求全表解析成功才装钩。
+//
 // 1.5.4：跨版本匹配的五处判据修正（详见 docs/MATCH_HANDOVER.md）：
 //   1) caller-side 恢复的候选加尺寸相容门（0.67~1.5 倍）——原来会把 61 字节的函数
 //      配到 109 字节那个身上，写成 conf=1 强证据，还把正确槽挤给插值。
@@ -63,7 +72,7 @@
 //     leafMap 再与 mapping 去重。此前两个旧函数会写进同一个新函数。
 #define CIV6_DLL_LOADER_VERSION_MAJOR 1
 #define CIV6_DLL_LOADER_VERSION_MINOR 5
-#define CIV6_DLL_LOADER_VERSION_PATCH 4
+#define CIV6_DLL_LOADER_VERSION_PATCH 5
 
 // RCDATA: magic(DWORD), format/major/minor/patch(WORD).
 // This identifies a format, not an authenticated publisher.

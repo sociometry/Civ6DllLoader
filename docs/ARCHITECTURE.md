@@ -2,7 +2,7 @@
 
 > 中文 | [English](ARCHITECTURE.en.md)
 
-- 适用版本：预发布 `1.5.4`（`common/LoaderVersion.h`），插件 ABI `CIV6_HOOK_API_VERSION = 1`。
+- 适用版本：预发布 `1.5.5`（`common/LoaderVersion.h`），插件 ABI `CIV6_HOOK_API_VERSION = 1`。
 - 这份文档是**唯一权威的架构说明**。
 - 约定：本文用 `file` / `file:函数名` 定位，尽量不写死行号（行号会随改动漂移）。
 - **⚠️ 标记 = 关键注意事项与设计约束**：包含生命周期边界、跨平台结构体布局差异以及跨线程调用的硬性约束。
@@ -209,7 +209,7 @@ EXE 的静态导入表中包含 `winmm.dll`（导入序号 15），Windows 加�
   旧的两步改名 + 失败回滚）→ 失败则回滚，当前安装保持不变；
 - 换完这一会话**仍在用内存里的旧版本**，必须重启才生效（日志写 `update applied ... (restart to take effect)`）。
 
-版本号与协议常量在 `common/LoaderProtocol.h` + `common/LoaderVersion.h`（`1.5.4`、RC 资源 id 105）。
+版本号与协议常量在 `common/LoaderProtocol.h` + `common/LoaderVersion.h`（`1.5.5`、RC 资源 id 105）。
 薄壳拿到的候选版本号也来自同一份 RC 资源——**安装器不执行候选 DLL 的 `DllMain`/TLS/导出**，只读资源。
 
 候选**不按 Mod 启用集过滤**（`ModScan::FindRuntimeCandidates` 中不调用 `FilterByEnabledMods`）：
