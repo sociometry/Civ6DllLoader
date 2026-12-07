@@ -113,28 +113,36 @@
     <ClInclude Include="..\common\Profiler.h" />
     <ClInclude Include="MinHook.h" />
     <ClInclude Include="NormHash.h" />
-    <ClInclude Include="PdataMatch.h" />
+    <ClInclude Include="SymbolMatch.h" />
+    <ClInclude Include="CrashCallStack.h" />
     <ClInclude Include="ProxyTypes.h" />
     <ClInclude Include="Runtime.h" />
     <ClInclude Include="framework.h" />
     <ClInclude Include="ImageAddress.h" />
+    <ClInclude Include="PristineImage.h" />
     <ClInclude Include="LoaderUpdate.h" />
     <ClInclude Include="LoaderUsage.h" />
     <ClInclude Include="PatchRegistry.h" />
     <ClInclude Include="PluginBoundary.h" />
     <ClInclude Include="PluginInFlight.h" />
     <ClInclude Include="UiInject.h" />
+    <ClInclude Include="BootGuard.h" />
+    <ClInclude Include="MatchSplash.h" />
     <ClInclude Include="ConfigIni.h" />
     <ClInclude Include="pch.h" />
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="BootGuard.cpp" />
+    <ClCompile Include="MatchSplash.cpp" />
     <ClCompile Include="RuntimeEntry.cpp" />
     <ClCompile Include="ProxyExports.cpp" />
     <ClCompile Include="LoaderUpdate.cpp" />
     <ClCompile Include="LegacyProxyMigration.cpp" />
     <ClCompile Include="LoaderUsage.cpp" />
     <ClCompile Include="ImageAddress.cpp" />
+    <ClCompile Include="PristineImage.cpp" />
     <ClCompile Include="LoaderHooks.cpp" />
+    <ClCompile Include="CrashCallStack.cpp" />
     <ClCompile Include="PatchRegistry.cpp" />
     <ClCompile Include="PluginBoundary.cpp" />
     <ClCompile Include="PluginInFlight.cpp" />
@@ -166,6 +174,8 @@
     <ClCompile Include="AddressResolve.cpp" />
     <ClCompile Include="PluginDomain.cpp" />
     <ClCompile Include="ScriptBridge.cpp" />
+    <ClCompile Include="EffectRegistry.cpp" />
+    <ClCompile Include="RequirementRegistry.cpp" />
     <ClCompile Include="HookEngine.cpp" />
     <ClCompile Include="Civ6MessageBus.cpp" />
     <ClCompile Include="HavokScript.cpp" />
@@ -173,7 +183,7 @@
     <ClCompile Include="..\common\Logger.cpp" />
     <ClCompile Include="..\common\Profiler.cpp" />
     <ClCompile Include="NormHash.cpp" />
-    <ClCompile Include="PdataMatch.cpp" />
+    <ClCompile Include="SymbolMatch.cpp" />
     <ClCompile Include="Runtime.cpp" />
     <ClCompile Include="pch.cpp"><PrecompiledHeader>Create</PrecompiledHeader></ClCompile>
   </ItemGroup>
@@ -182,4 +192,3 @@
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>
-
