@@ -49,7 +49,7 @@ bool Civ6MessageBus::RegisterHandler(const std::string& name, MessageHandler han
         if (canRegister && !canRegister()) return false;
         const auto existing = handlers_.find(name);
         if (existing != handlers_.end() && existing->second->owner != owner) {
-            Logger::Log("Message handler name conflict rejected: %s", name.c_str());
+            Logger::Error("Message handler name conflict rejected: %s", name.c_str());
             return false;
         }
         if (existing != handlers_.end()) {
@@ -149,7 +149,7 @@ void SendMessageToImpl(const char* pluginName, const char* topic, const void* da
     // 都是一次裸 strlen。与其它字符串入口同一口径：锁外先抄进 Loader 自有存储。
     std::string nameCopy;
     if (!PluginBoundary::CopyCString(pluginName, nameCopy) || nameCopy.empty()) {
-        Logger::Log("SendMessageTo rejected: pluginName pointer unreadable or empty");
+        Logger::Error("SendMessageTo rejected: pluginName pointer unreadable or empty");
         return;
     }
     g_bus.SendTo(nameCopy, topic, data, len);

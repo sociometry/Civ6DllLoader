@@ -12,6 +12,8 @@
 #include "PluginTableAccess.h"
 #include "ScriptBridge.h"
 #include "AddressResolve.h"
+#include "EffectRegistry.h"
+#include "RequirementRegistry.h"
 #include "PluginDomain.h"
 #include "../common/HookAPI.h"
 #include "../common/Logger.h"
@@ -28,6 +30,42 @@ using namespace std;
 
 // 只读契约：Loader 初始化后从不写它（全是取地址/读取），插件也只该读。
 // const 让它落到 .rdata（PAGE_READONLY）——插件写它会当场 AV，被 CallOnLoadSafe 接住。
+// RegisterModifierEffect 的 ABI 入口：把插件的描述转交给机制层。
+// 参数是插件内存里的结构体，先做有界校验再透传（EffectRegistry::Register 会做完整校验）。
+static bool RegisterModifierEffectApi(const ModifierEffectDesc* desc) {
+    // desc 与 desc->typeName 都是插件内存。锁外做有界抄写，之后只碰副本：
+    // Register 内部会 strdup 名字、按名字算哈希，直接读插件指针会有两个风险
+    // （指针不可读时炸在 Register 里、或插件卸载后字符串悬垂）。
+    ModifierEffectDesc copy{};
+    if (!PluginBoundary::CopyPod(desc, copy)) {
+        Logger::Error("RegisterModifierEffect rejected: desc pointer unreadable");
+        return false;
+    }
+    std::string nameCopy;
+    if (!PluginBoundary::CopyCString(copy.typeName, nameCopy)) {
+        Logger::Error("RegisterModifierEffect rejected: typeName pointer unreadable");
+        return false;
+    }
+    copy.typeName = nameCopy.c_str();
+    return EffectRegistry::Register(&copy);
+}
+
+// RegisterRequirement 的 ABI 入口：先做有界抄写，再交给机制层。
+static bool RegisterRequirementApi(const RequirementDesc* desc) {
+    RequirementDesc copy{};
+    if (!PluginBoundary::CopyPod(desc, copy)) {
+        Logger::Error("RegisterRequirement rejected: desc pointer unreadable");
+        return false;
+    }
+    std::string nameCopy;
+    if (!PluginBoundary::CopyCString(copy.typeName, nameCopy)) {
+        Logger::Error("RegisterRequirement rejected: typeName pointer unreadable");
+        return false;
+    }
+    copy.typeName = nameCopy.c_str();
+    return RequirementRegistry::Register(&copy);
+}
+
 static const HookAPI g_hookApi = {
     CIV6_HOOK_API_VERSION,
     static_cast<uint32_t>(sizeof(HookAPI)),
@@ -123,6 +161,10 @@ static const HookAPI g_hookApi = {
     &HookEngine::UnregisterGlobalCaptureImpl,
     &ScriptBridge::RegisterGlobalScriptImpl,
     &ScriptBridge::LuaNextImpl,
+
+    &RegisterModifierEffectApi,
+
+    &RegisterRequirementApi,
 };
 
 // ==== RuntimeHookContext / HookApiQuery ====
@@ -204,6 +246,6 @@ void LoaderCore::VerifyHookApiTableProtection() {
 // 放在表定义之后，确保断言的是【实际发布的这张表】。
 static_assert(sizeof(HookAPI) == sizeof(uint32_t) * 2 + CIV6_HOOK_API_ENTRY_COUNT * sizeof(void*),
     "HookAPI 布局与 CIV6_HOOK_API_ENTRY_COUNT 不一致：加字段后要同步这个常量");
-static_assert(offsetof(HookAPI, LuaNext) == sizeof(uint32_t) * 2 +
+static_assert(offsetof(HookAPI, RegisterRequirement) == sizeof(uint32_t) * 2 +
     (CIV6_HOOK_API_ENTRY_COUNT - 1) * sizeof(void*),
     "HookAPI 末字段偏移不符：追加字段时顺序不能变（插件按偏移读）");

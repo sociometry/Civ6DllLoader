@@ -268,7 +268,7 @@ static HookSite* GetOrCreateHookSiteLocked(void* target, const char* why) {
     HookSite* site = &it->second;
 
     if (!created && site->poisoned) {
-        Logger::Log("HookSite: target %p is poisoned (stale MinHook record from an unmapped image); "
+        Logger::Error("HookSite: target %p is poisoned (stale MinHook record from an unmapped image); "
                     "refusing (%s)", target, why ? why : "");
         return nullptr;
     }
@@ -282,7 +282,7 @@ static HookSite* GetOrCreateHookSiteLocked(void* target, const char* why) {
     // 插件 detour 在 InstallHookImpl 里查过，先 Patch 再装捕获/共享钩可以绕过去。
     // 调用方已持 MinHookMutex；PatchRegistry 的临界区是叶子锁（固定顺序 MinHook -> Patch）。
     if (PatchRegistry::OverlapsRegistered(target, kHookPrologueWindow)) {
-        Logger::Log("HookSite: target %p overlaps a registered patch; refusing (%s)",
+        Logger::Error("HookSite: target %p overlaps a registered patch; refusing (%s)",
             target, why ? why : "");
         if (created) g_hookSites.erase(it);
         return nullptr;
@@ -304,7 +304,7 @@ static HookSite* GetOrCreateHookSiteLocked(void* target, const char* why) {
         }
         if (!samePrologue) {
             site->poisoned = true;
-            Logger::Log("HookSite: recordStale target=%p 前导字节与建记录时不一致（旧映像已卸载/地址被复用）；"
+            Logger::Error("HookSite: recordStale target=%p 前导字节与建记录时不一致（旧映像已卸载/地址被复用）；"
                         "拒绝触碰它的 MinHook 记录 (fail-closed) (%s)", target, why ? why : "");
             return nullptr;
         }
@@ -313,7 +313,7 @@ static HookSite* GetOrCreateHookSiteLocked(void* target, const char* why) {
             MH_DisableHook(target);
             const MH_STATUS st = MH_RemoveHook(target);
             if (st != MH_OK && st != MH_ERROR_NOT_CREATED) {
-                Logger::Log("HookSite: stale hook remove failed target=%p status=%s",
+                Logger::Error("HookSite: stale hook remove failed target=%p status=%s",
                     target, MH_StatusToString(st));
             }
         }
@@ -332,7 +332,7 @@ static HookSite* GetOrCreateHookSiteLocked(void* target, const char* why) {
     }
 
     if (!site->stubCode && !BuildHookHubStub(site, &site->stubCode)) {
-        Logger::Log("HookSite: stub build failed target=%p (%s)", target, why ? why : "");
+        Logger::Error("HookSite: stub build failed target=%p (%s)", target, why ? why : "");
         if (created) g_hookSites.erase(it);
         return nullptr;
     }
@@ -354,7 +354,7 @@ static HookSite* GetOrCreateHookSiteLocked(void* target, const char* why) {
             MH_RemoveHook(target);
             status = MH_CreateHook(target, site->stubCode, &site->minhookTrampoline);
         } else {
-            Logger::Log("HookSite: target %p already hooked by another owner; refusing to replace (%s)",
+            Logger::Error("HookSite: target %p already hooked by another owner; refusing to replace (%s)",
                 target, why ? why : "");
             if (created) g_hookSites.erase(it);
             else site->poisoned = true;   // 不是我们的记录：别再碰这个地址
@@ -362,7 +362,7 @@ static HookSite* GetOrCreateHookSiteLocked(void* target, const char* why) {
         }
     }
     if (status != MH_OK) {
-        Logger::Log("HookSite: MH_CreateHook failed target=%p status=%s (%s)",
+        Logger::Error("HookSite: MH_CreateHook failed target=%p status=%s (%s)",
             target, MH_StatusToString(status), why ? why : "");
         if (created) g_hookSites.erase(it);
         return nullptr;
@@ -372,14 +372,14 @@ static HookSite* GetOrCreateHookSiteLocked(void* target, const char* why) {
     site->prologueValid = PluginBoundary::TryReadRaw(target, site->prologueBackup,
         HookSite::kGuardBytes, HookSite::kGuardBytes);
     if (!site->prologueValid) {
-        Logger::Log("HookSite: target %p 前导字节不可读；本次仍建站，但 recordStale 只能 fail-closed (%s)",
+        Logger::Error("HookSite: target %p 前导字节不可读；本次仍建站，但 recordStale 只能 fail-closed (%s)",
             target, why ? why : "");
     }
     // 先把 stub 的尾跳目标置为新 trampoline，再 Enable：否则 Enable 之后、赋值之前进入
     // stub 的调用会 jmp 到 nullptr。
     site->nextTarget = site->minhookTrampoline;
     if ((status = MH_EnableHook(target)) != MH_OK) {
-        Logger::Log("HookSite: MH_EnableHook failed target=%p status=%s (%s)",
+        Logger::Error("HookSite: MH_EnableHook failed target=%p status=%s (%s)",
             target, MH_StatusToString(status), why ? why : "");
         MH_RemoveHook(target);
         if (created) g_hookSites.erase(it);
@@ -408,7 +408,7 @@ bool HookEngine::InstallLoaderDetourOnSite(void* target, void* detour, void** or
     lock_guard<mutex> hookLock(Runtime::MinHookMutex());
     HookSite* site = GetOrCreateHookSiteLocked(target, why);
     if (!site) {
-        Logger::Log("InstallLoaderDetourOnSite: hook site unavailable target=%p (%s)",
+        Logger::Error("InstallLoaderDetourOnSite: hook site unavailable target=%p (%s)",
             target, why ? why : "");
         return false;
     }
@@ -483,23 +483,23 @@ bool InstallHookImpl(void* target, void* detour, void** original) {
     // Runtime::MinHookMutex() 一起泄漏（/EHsc 下 lock_guard 不析构 -> 永久死锁）。
     // 注意：target 属于游戏模块，不是插件内存——判据是"这个指针值可不可信"，不是"它属于谁"。
     if (!PluginBoundary::IsReadable(target, PluginBoundary::kMinHookTargetSpan)) {
-        Logger::Log("InstallHook rejected: target not readable %p (span=%zu)",
+        Logger::Error("InstallHook rejected: target not readable %p (span=%zu)",
             target, PluginBoundary::kMinHookTargetSpan);
         return false;
     }
     if (original && !PluginBoundary::IsWritable(original, sizeof(void*))) {
-        Logger::Log("InstallHook rejected: original out-param not writable %p", original);
+        Logger::Error("InstallHook rejected: original out-param not writable %p", original);
         return false;
     }
     lock_guard<std::recursive_mutex> lifecycleLock(LoaderCore::LifecycleMutex());
     PluginBoundary::LoaderLockScope pbLockScope;
     if (PatchRegistry::OverlapsRegistered(target, kHookPrologueWindow)) {
-        Logger::Log("InstallHook rejected: target %p overlaps a registered patch "
+        Logger::Error("InstallHook rejected: target %p overlaps a registered patch "
                     "(unpatch it first)", target);
         return false;
     }
     if (PluginDomain::TargetInTearingDownGameCore(target)) {
-        Logger::Log("InstallHook rejected: target %p belongs to tearing-down GameCore", target);
+        Logger::Error("InstallHook rejected: target %p belongs to tearing-down GameCore", target);
         return false;
     }
     auto owner = PluginDomain::RequirePluginOwner(detour, "InstallHook");
@@ -513,11 +513,11 @@ bool InstallHookImpl(void* target, void* detour, void** original) {
     lock_guard<mutex> hookLock(Runtime::MinHookMutex());
     HookSite* site = GetOrCreateHookSiteLocked(target, "InstallHook");
     if (!site) {
-        Logger::Log("InstallHook: hook site unavailable target=%p", target);
+        Logger::Error("InstallHook: hook site unavailable target=%p", target);
         return false;
     }
     if (site->activeDetour) {
-        Logger::Log("InstallHook rejected: target %p already has a detour (owner=%ls detour=%p)",
+        Logger::Error("InstallHook rejected: target %p already has a detour (owner=%ls detour=%p)",
             target, site->detourOwner.c_str(), site->activeDetour);
         return false;
     }
@@ -606,7 +606,7 @@ extern "C" void CaptureDispatch(void* regs, uint32_t paramIndex, void* sitePtr) 
     for (const HookSite::CaptureOut& out : site->captureOuts) {
         if (!out.address) continue;
         if (!SafeWritePointer(out.address, const_cast<void*>(val))) {
-            Logger::Log("CaptureDispatch: out slot not writable %p (plugin freed it?)",
+            Logger::Error("CaptureDispatch: out slot not writable %p (plugin freed it?)",
                 static_cast<const void*>(out.address));
         }
     }
@@ -651,19 +651,19 @@ static bool IsExecutableTargetSpan(const void* p, size_t len) {
 bool RegisterGlobalCaptureCore(void* providerAddress, uint32_t paramIndex, void** out,
                                       const std::wstring& ownerId) {
     if (!providerAddress || !out || paramIndex > 3) {
-        Logger::Log("RegisterGlobalCapture rejected: bad args provider=%p param=%u out=%p",
+        Logger::Error("RegisterGlobalCapture rejected: bad args provider=%p param=%u out=%p",
             providerAddress, static_cast<unsigned>(paramIndex), static_cast<void*>(out));
         return false;
     }
     // 页属性探测放在取生命周期锁【之前】（PluginBoundary 不变量）；探测本身是纯
     // VirtualQuery，不会产生访问违例。
     if (!PluginBoundary::IsReadable(providerAddress, PluginBoundary::kMinHookTargetSpan)) {
-        Logger::Log("RegisterGlobalCapture rejected: provider not readable %p (span=%zu)",
+        Logger::Error("RegisterGlobalCapture rejected: provider not readable %p (span=%zu)",
             providerAddress, PluginBoundary::kMinHookTargetSpan);
         return false;
     }
     if (!IsExecutableTargetSpan(providerAddress, PluginBoundary::kMinHookTargetSpan)) {
-        Logger::Log("RegisterGlobalCapture rejected: provider not in an executable page %p (span=%zu)",
+        Logger::Error("RegisterGlobalCapture rejected: provider not in an executable page %p (span=%zu)",
             providerAddress, PluginBoundary::kMinHookTargetSpan);
         return false;
     }
@@ -683,7 +683,7 @@ bool RegisterGlobalCaptureCore(void* providerAddress, uint32_t paramIndex, void*
         site = GetOrCreateHookSiteLocked(providerAddress, "RegisterGlobalCapture");
     }
     if (!site) {
-        Logger::Log("RegisterGlobalCapture: hook site unavailable provider=%p", providerAddress);
+        Logger::Error("RegisterGlobalCapture: hook site unavailable provider=%p", providerAddress);
         return false;
     }
 
@@ -717,7 +717,7 @@ bool RegisterGlobalCaptureImpl(void* providerAddress, uint32_t paramIndex, void*
     // providerAddress 只探页属性（VirtualQuery，不解引用）。CaptureDispatch 侧另有叶子
     // SEH 兜底（防插件注册后自行释放该地址 / 改页保护）。
     if (!PluginBoundary::IsWritable(out, sizeof(void*))) {
-        Logger::Log("RegisterGlobalCapture rejected: out slot not writable %p",
+        Logger::Error("RegisterGlobalCapture rejected: out slot not writable %p",
             static_cast<const void*>(out));
         return false;
     }
@@ -746,7 +746,7 @@ bool RegisterGlobalCaptureImpl(void* providerAddress, uint32_t paramIndex, void*
 // 只摘自己的槽：ownerId 不匹配一律拒绝，防止一个插件借地址撤销别人的订阅。
 bool UnregisterGlobalCaptureCore(void* providerAddress, void** out, const std::wstring& ownerId) {
     if (!providerAddress || !out) {
-        Logger::Log("UnregisterGlobalCapture rejected: bad args provider=%p out=%p",
+        Logger::Error("UnregisterGlobalCapture rejected: bad args provider=%p out=%p",
             providerAddress, static_cast<void*>(out));
         return false;
     }
@@ -799,7 +799,7 @@ bool UnregisterGlobalCaptureCore(void* providerAddress, void** out, const std::w
 // 指向目标的引用，目标域正在拆除时也应当允许插件把自己的槽收回去。
 bool UnregisterGlobalCaptureImpl(void* providerAddress, void** out) {
     if (!providerAddress || !out) {
-        Logger::Log("UnregisterGlobalCapture rejected: bad args provider=%p out=%p",
+        Logger::Error("UnregisterGlobalCapture rejected: bad args provider=%p out=%p",
             providerAddress, static_cast<void*>(out));
         return false;
     }

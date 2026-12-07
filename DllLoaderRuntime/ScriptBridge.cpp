@@ -22,7 +22,7 @@
 #include "Localization.h"
 #include "../common/ModScan.h"   // WideToNarrow（跨 Lua 边界只走 UTF-8）
 #include "PatchRegistry.h"
-#include "PdataMatch.h"
+#include "SymbolMatch.h"
 #include "PluginBoundary.h"
 #include "PluginDomain.h"
 #include "PluginInFlight.h"
@@ -53,7 +53,7 @@ namespace ScriptBridge {
 // PushMethods 目标不需要配置表：符号名由插件在 PushLuaMethods 第一个参数里直接给出，
 // 签名形态由第二个参数（sigType）给出。
 
-// Symbol RVAs live in Civ6DllLoader.symdb.bin (see PdataMatch.cpp).
+// Symbol RVAs live in Civ6DllLoader.symdb.bin (see SymbolMatch.cpp).
 
 static mutex g_scriptStateMutex;
 static mutex g_pushStateMutex;
@@ -92,7 +92,7 @@ constexpr char kGameEventCurrentGamePattern[] =
 // GameSignals::Subscribe 内 "mov rdi, cs:ms_pkCurrentGame" 指令地址（按代缓存，重扫兜底）。
 static void* g_gameEventContainerHit = nullptr;
 
-// ---- 引擎侧脚本贡献点：LuaSystem::LuaExposureLibrary::Register(lua_State*) ----
+// ---- 引擎侧脚本贡献点：AppLuaDBLibrary::Register(lua_State* L, lua_State* dbL) ----
 //
 // 为什么选它：
 //   * 它是【每个 thread 都会走】的极少数函数之一 —— LuaScriptSystem::RegisterThreadLibraries
@@ -107,18 +107,28 @@ static void* g_gameEventContainerHit = nullptr;
 // 独立的环境表（LuaUtils::PushThreadAndEnvironment 会遍历 _G.Threads 逐个匹配），
 // 所以"只往主 VM 挂一份"是不够的，必须每个 thread 各挂一份。
 //
-// IDA 实测：DX11 0x974CC0（size 0x1A）、DX12 0x982AE0（size 0x1A）。
+// IDA 实测：DX11 0x974D70、DX12 0x983830（rva_to_symbol + IDA 核对）。
 // 下面这条 AOB 在两版各命中 3 处，按地址升序第 3 个即目标（前两处是同形态的其它
 // Register 包装，头部 5 条指令完全一致，只能靠序号区分）。
-constexpr char kAob_LuaExposureRegister[] =
-    "4C 8B C1 48 8D 15 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 48 8B 49 10 E9";
-constexpr HookInfoExe kExeLuaExposureRegister = {
-    HookRva(0x974CC0, kAob_LuaExposureRegister, 3),
-    HookRva(0x982AE0, kAob_LuaExposureRegister, 3)
+//
+// 这个 thunk 不在 .pdata 里（没有函数体边界），所以工具不会拿后面的 CC 填充和邻居
+// 序言把它"补成唯一"——那样换个编译版本填充就变，整条模式失效。16 字节 + index 更稳。
+// 【改用 AppLuaDBLibrary::Register 作为触发点】（原 LuaExposureLibrary::Register thunk 弃用）
+// 为什么换：原目标是 5 条指令的 thunk、没有直接 call，3 个同形候选只能靠排序区分，无法用
+// vice 联立；而 AppLuaDBLibrary::Register 是普通函数（95 字节）：
+//   * 每个 thread 都走 —— createLuaThread(GamePlay) 与 RegisterThreadLibraries(UI) 各调一次；
+//   * 第一个参数 rcx 就是该 thread 的 lua_State*（直接喂给 ExposeLibraryToThread）；
+//   * AOB 唯一且**跨两变体通用**（dx11 0x2A11E0 / dx12 0x2A29A0 同一段模式各命中 1 处）；
+//   * 返回 bool（尾调用 CCallWithErrorHandling 透传）。
+// aobgen.py site --exe <dx11> --rva 0x2A11E0 生成（17 字节最短唯一前缀）；
+// aobgen.py check --cross <dx12> 复核：dx12 唯一命中，位移 +0x17C0（= 0x2A29A0）。
+constexpr HookInfoExe kExeLuaDBRegister = {
+    HookRva(0x2A11E0),
+    HookRva(0x2A29A0)
 };
 
-typedef int64_t(__fastcall* LuaExposureRegisterFn)(void* threadL);
-static LuaExposureRegisterFn g_origLuaExposureRegister = nullptr;
+typedef int64_t(__fastcall* LuaDBRegisterFn)(void* threadL, void* dbL);
+static LuaDBRegisterFn g_origLuaDBRegister = nullptr;
 
 constexpr int kMaxRegisteredGameEvents = 32;
 
@@ -422,7 +432,7 @@ static bool GameEventInvokeLuaSeh(const char* name, GameEventPushFn pushFn,
         hks::getfield(s, -1, "Call");
         int nargs = 0;
         if (pushFn && !GameEventPushArgsSeh(pushFn, L, payload, &nargs)) {
-            Logger::Log("GameEvent: InvokeLua pushFn failed name=%s", name);
+            Logger::Error("GameEvent: InvokeLua pushFn failed name=%s", name);
             ok = false;   // 参数不完整，不继续调用
         } else {
             const int argc = (nargs < 0) ? 0 : nargs;
@@ -442,10 +452,10 @@ static void WarnEngineUtilityUnavailable(const char* name) {
     static std::atomic<int> s_warned{ 0 };
     const int seen = s_warned.fetch_add(1, std::memory_order_relaxed);
     if (seen < 10) {
-        Logger::Log("GameEvent: TriggerGameEvent(\"%s\") refused: EngineUtility unavailable "
+        Logger::Error("GameEvent: TriggerGameEvent(\"%s\") refused: EngineUtility unavailable "
                     "(GameCore lock state unknown; AOB pattern mismatch or GameCore not ready)", name);
     } else if (seen == 10) {
-        Logger::Log("GameEvent: EngineUtility still unavailable; further refusals are not logged");
+        Logger::Error("GameEvent: EngineUtility still unavailable; further refusals are not logged");
     }
 }
 
@@ -464,7 +474,7 @@ static bool GameEventInvokeLuaImpl(const char* name, GameEventPushFn pushFn,
     }
     if (!hks::getfield || !hks::setfield || !hks::createtable || !hks::pcall ||
         !hks::gettop || !hks::pop) {
-        Logger::Log("GameEvent: InvokeLua hks-imports-missing name=%s", name);
+        Logger::Error("GameEvent: InvokeLua hks-imports-missing name=%s", name);
         return false;
     }
 
@@ -473,7 +483,7 @@ static bool GameEventInvokeLuaImpl(const char* name, GameEventPushFn pushFn,
     __try {
         base = hks::gettop(reinterpret_cast<hks::lua_State*>(L));
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        Logger::Log("GameEvent: InvokeLua gettop failed name=%s", name);
+        Logger::Error("GameEvent: InvokeLua gettop failed name=%s", name);
         return false;
     }
 
@@ -531,7 +541,7 @@ static bool GameEventInvokeLuaImpl(const char* name, GameEventPushFn pushFn,
                 reinterpret_cast<void(__fastcall*)(void*)>(engineVtable[8])(eu); // GetGameCoreLock
             } __except (EXCEPTION_EXECUTE_HANDLER) {
                 // 已释放锁但取回失败：后续 Lua/游戏逻辑将在无锁状态下运行，必须留痕。
-                Logger::Log("GameEvent: failed to re-acquire GameCore lock code=0x%08X name=%s",
+                Logger::Error("GameEvent: failed to re-acquire GameCore lock code=0x%08X name=%s",
                     GetExceptionCode(), name);
             }
         }
@@ -570,7 +580,7 @@ bool TriggerGameEventImpl(const char* name, const void* payload) {
     // 事件名指针就会在持锁状态下访存失败 -> lock_guard 不析构 -> 锁永久泄漏。
     std::string nameCopy;
     if (!PluginBoundary::CopyCString(name, nameCopy) || nameCopy.empty()) {
-        Logger::Log("TriggerGameEvent rejected: name pointer unreadable");
+        Logger::Error("TriggerGameEvent rejected: name pointer unreadable");
         return false;
     }
 
@@ -597,7 +607,7 @@ bool TriggerGameEventImpl(const char* name, const void* payload) {
     // 事件名只归注册它的那个 owner；调用方（若能判定）必须是同一个 owner。
     if (const auto callerOwner = PluginDomain::ResolvePluginOwnerForAddress(callerAddress)) {
         if (callerOwner->ownerId != owner) {
-            Logger::Log("TriggerGameEvent rejected: \"%s\" is owned by %ls, triggered by %ls",
+            Logger::Error("TriggerGameEvent rejected: \"%s\" is owned by %ls, triggered by %ls",
                 nameCopy.c_str(), owner.c_str(), callerOwner->ownerId.c_str());
             return false;
         }
@@ -606,7 +616,7 @@ bool TriggerGameEventImpl(const char* name, const void* payload) {
     if (!inFlight) inFlight = PluginInFlight::Resolve(owner);
     auto callbackGuard = PluginInFlight::Enter(inFlight, PluginInFlight::Kind::GameEvent);
     if (!callbackGuard) {
-        Logger::Log("TriggerGameEvent: rejected for inactive owner=%ls name=%s",
+        Logger::Error("TriggerGameEvent: rejected for inactive owner=%ls name=%s",
             owner.c_str(), nameCopy.c_str());
         return false;
     }
@@ -622,7 +632,7 @@ bool RegisterGameEventImpl(const char* name, GameEventPushFn pushFn) {
     // 的 strcmp / memcpy —— 一个没有结尾符的指针会一路读到出错为止。
     std::string nameCopy;
     if (!PluginBoundary::CopyCString(name, nameCopy) || nameCopy.empty()) {
-        Logger::Log("RegisterGameEvent rejected: name pointer unreadable");
+        Logger::Error("RegisterGameEvent rejected: name pointer unreadable");
         return false;
     }
     const size_t nameLength = nameCopy.size();
@@ -650,7 +660,7 @@ bool RegisterGameEventImpl(const char* name, GameEventPushFn pushFn) {
     for (const auto& ev : g_gameEvents) {
         if (!ev.name[0] || nameCopy != ev.name) continue;
         if (ev.ownerId == owner->ownerId) return true;       // 同 owner 重复注册：幂等
-        Logger::Log("RegisterGameEvent rejected: name \"%s\" already owned by another plugin "
+        Logger::Error("RegisterGameEvent rejected: name \"%s\" already owned by another plugin "
                     "(requested by %ls)", nameCopy.c_str(), owner->ownerId.c_str());
         return false;
     }
@@ -717,7 +727,7 @@ HookApiPushMethodsResult PushLuaMethodsImpl(
         return kHookApiPushMethodsFailed;
     }
     if (count > PluginBoundary::kMaxLuaMethodsPerCall) {
-        Logger::Log("PushLuaMethods rejected: count=%u over limit", count);
+        Logger::Error("PushLuaMethods rejected: count=%u over limit", count);
         return kHookApiPushMethodsFailed;
     }
 
@@ -726,7 +736,7 @@ HookApiPushMethodsResult PushLuaMethodsImpl(
     // 插件内存。任何一处是坏地址都在这里失败 —— 此刻没有锁被持有，失败是干净的。
     std::string symbolName;
     if (!PluginBoundary::CopyCString(pushMethodsSymbol, symbolName) || symbolName.empty()) {
-        Logger::Log("PushLuaMethods rejected: symbol pointer unreadable");
+        Logger::Error("PushLuaMethods rejected: symbol pointer unreadable");
         return kHookApiPushMethodsFailed;
     }
     std::vector<StoredLuaMethod> copies;
@@ -734,14 +744,14 @@ HookApiPushMethodsResult PushLuaMethodsImpl(
     for (uint32_t i = 0; i < count; ++i) {
         LuaMethodInfo raw{};                       // POD：结构体本身也是插件内存
         if (!PluginBoundary::CopyPod(&methods[i], raw)) {
-            Logger::Log("PushLuaMethods rejected: LuaMethodInfo[%u] unreadable", i);
+            Logger::Error("PushLuaMethods rejected: LuaMethodInfo[%u] unreadable", i);
             return kHookApiPushMethodsFailed;
         }
         StoredLuaMethod method;
         method.luaMethodFunc = raw.luaMethodFunc;
         if (!PluginBoundary::CopyCString(raw.internalName, method.internalName) ||
             !PluginBoundary::CopyCString(raw.exposedName, method.exposedName)) {
-            Logger::Log("PushLuaMethods rejected: method names[%u] unreadable", i);
+            Logger::Error("PushLuaMethods rejected: method names[%u] unreadable", i);
             return kHookApiPushMethodsFailed;
         }
         copies.push_back(std::move(method));
@@ -777,7 +787,7 @@ HookApiPushMethodsResult PushLuaMethodsImpl(
             reinterpret_cast<const void*>(copies[i].luaMethodFunc), "PushLuaMethods");
         if (!methodOwner || methodOwner->ownerId != owner->ownerId ||
                 !MergeLuaMethod(batch, copies[i])) {
-            Logger::Log("PushLuaMethods rejected: invalid or conflicting method for %s",
+            Logger::Error("PushLuaMethods rejected: invalid or conflicting method for %s",
                 symbolName.c_str());
             return kHookApiPushMethodsFailed;
         }
@@ -786,20 +796,20 @@ HookApiPushMethodsResult PushLuaMethodsImpl(
     // 登记只在当次安装内生效：Loader 不再为下一代 GameCore 保存登记表，因此 GameCore
     // 未就绪时无法延迟安装（Deferred 不再产生），直接失败。
     if (!IsGameCorePhaseReady()) {
-        Logger::Log("PushLuaMethods: GameCore not ready; cannot install %s "
+        Logger::Error("PushLuaMethods: GameCore not ready; cannot install %s "
                     "(no deferred registration)", symbolName.c_str());
         return kHookApiPushMethodsFailed;
     }
     void* target = ResolveCurrentGameCoreByName(symbolName.c_str());
     if (!target) {
-        Logger::Log("PushLuaMethods: resolve failed: %s", symbolName.c_str());
+        Logger::Error("PushLuaMethods: resolve failed: %s", symbolName.c_str());
         return kHookApiPushMethodsFailed;
     }
     void* base = sigType == kHookApiPushNoManager
         ? InstallPushMethodsNoManager(target, batch, owner->ownerId)
         : InstallPushMethodsWithManager(target, batch, owner->ownerId);
     if (!base) {
-        Logger::Log("PushLuaMethods: install failed: %s", symbolName.c_str());
+        Logger::Error("PushLuaMethods: install failed: %s", symbolName.c_str());
         return kHookApiPushMethodsFailed;
     }
     return kHookApiPushMethodsInstalled;
@@ -811,7 +821,7 @@ static void CallScriptGlobalsSafe(ScriptGlobalsFn fn, void* L) {
     __try {
         fn(L);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        Logger::Log("ScriptGlobals callback crashed code=0x%08X", GetExceptionCode());
+        Logger::Error("ScriptGlobals callback crashed code=0x%08X", GetExceptionCode());
     }
 }
 
@@ -837,7 +847,7 @@ void __cdecl Hook_RegisterScriptData(hks::lua_State* L) {
         if (callbackGuard) {
             CallScriptGlobalsSafe(entry.fn, reinterpret_cast<void*>(L));
         } else {
-            Logger::Log("RegisterScriptData: registrar[%zu] skipped for inactive owner=%ls",
+            Logger::Warn("RegisterScriptData: registrar[%zu] skipped for inactive owner=%ls",
                 i, entry.owner.c_str());
         }
         Logger::Log("RegisterScriptData: registrar[%zu] end", i);
@@ -885,26 +895,26 @@ void EnsureScriptHooksInstalled() {
     if (!g_scriptGlobals.empty()) {
         void* target = ResolveCurrentGameCoreByName("GameCore::Lua::Utility::RegisterScriptData");
         if (!target) {
-            Logger::Log("EnsureScriptHooksInstalled: RegisterScriptData address missing");
+            Logger::Error("EnsureScriptHooksInstalled: RegisterScriptData address missing");
         } else if (HookEngine::InstallLoaderDetourOnSite(target,
                        reinterpret_cast<void*>(&Hook_RegisterScriptData),
                        reinterpret_cast<void**>(&g_origRegisterScriptData), "ScriptData")) {
             Logger::Log("EnsureScriptHooksInstalled: hooked RegisterScriptData at %p", target);
         } else {
-            Logger::Log("EnsureScriptHooksInstalled: RegisterScriptData hook install failed "
+            Logger::Error("EnsureScriptHooksInstalled: RegisterScriptData hook install failed "
                         "(target held by another detour?)");
         }
     }
     if (!g_scriptGlobalsUI.empty()) {
         void* target = ResolveCurrentGameCoreByName("GameCore::Lua::Utility::RegisterScriptDataForUI");
         if (!target) {
-            Logger::Log("EnsureScriptHooksInstalled: RegisterScriptDataForUI address missing");
+            Logger::Error("EnsureScriptHooksInstalled: RegisterScriptDataForUI address missing");
         } else if (HookEngine::InstallLoaderDetourOnSite(target,
                        reinterpret_cast<void*>(&Hook_RegisterScriptDataForUI),
                        reinterpret_cast<void**>(&g_origRegisterScriptDataForUI), "ScriptDataForUI")) {
             Logger::Log("EnsureScriptHooksInstalled: hooked RegisterScriptDataForUI at %p", target);
         } else {
-            Logger::Log("EnsureScriptHooksInstalled: RegisterScriptDataForUI hook install failed "
+            Logger::Error("EnsureScriptHooksInstalled: RegisterScriptDataForUI hook install failed "
                         "(target held by another detour?)");
         }
     }
@@ -961,7 +971,7 @@ static void EnsureGlobalScriptHooksInstalled();
 // 与 GameCore 两个入口的区别：那两个挂的是 GameCore.dll 的 RegisterScriptData，只能覆盖
 // gameplay / UI 那两个 state；这里挂的是主 VM 的 globals，所有 thread 共享同一张表，
 // 因此主菜单与对局两个阶段都能跑到，两类插件也都能用。
-// 登记本身不执行回调：主 VM 还没就绪，执行点是 LuaExposureLibrary::Register 的 detour 与两个补跑点。
+// 登记本身不执行回调：主 VM 还没就绪，执行点是 AppLuaDBLibrary::Register 的 detour 与两个补跑点。
 void RegisterGlobalScriptImpl(ScriptGlobalsFn fn) {
     if (!fn) return;
     {
@@ -978,7 +988,7 @@ void RegisterGlobalScriptImpl(ScriptGlobalsFn fn) {
             owner->ownerId, fn, PluginInFlight::Resolve(owner->ownerId) });
     }
     Logger::Log("RegisterGlobalScript: queued for the engine main lua_State");
-    // 尽早把 LuaExposureLibrary::Register 挂上：Global 插件在阶段 A 就注册，通常早于 GUIInit。
+    // 尽早把 AppLuaDBLibrary::Register 挂上：Global 插件在阶段 A 就注册，通常早于 GUIInit。
     EnsureGlobalScriptHooksInstalled();
 }
 
@@ -1057,48 +1067,56 @@ std::string DescribeState(void* L) {
     return std::string(buf);
 }
 
-// ==== Hook_LuaExposureRegister ====
-// LuaExposureLibrary::Register 的 detour：先跑插件登记的全局脚本，再走原函数。
-// 放在原函数之前是有意的——原函数返回时栈顶留着刚建好的表（返回 1），
-// 那之后再调插件代码容易破坏调用方对栈的预期。
-int64_t __fastcall Hook_LuaExposureRegister(void* threadL) {
+// ==== Hook_LuaDBRegister ====
+// AppLuaDBLibrary::Register(lua_State* mainL, lua_State* threadL) 的 detour。
+//
+// 【参数语义，勿弄反】第一参数不是线程 state：
+//   AppLuaScriptSystem::RegisterThreadLibraries(0x4D55A0) 里
+//     mov rsi, [cs:ms_apSingletonInstance + 10h]   ; = 主 VM 的 lua_State
+//     mov rdi, [LuaThread + 8]                     ; = 该 thread 的 state
+//     ... call AppLuaDBLibrary::Register(rsi, rdi)
+//   所以 rcx = 主 VM（全局，所有 thread 共享），rdx = 线程 state。
+// 插件全局脚本必须挂到【线程 state】上（每个 thread 各自的环境表才看得见），
+// 因此这里一律用第二个参数，绝不能用第一个。
+int64_t __fastcall Hook_LuaDBRegister(void* mainL, void* threadState) {
     SharedDetourActivity activity;
     // 插件全局挂到【主 VM 的 globals】上：所有 lua_newthread 派生出来的 thread 共享同一张
     // 全局表，所以挂一次就够，GamePlay 与 UI 都看得见（官方 Locale 也是这么做的）。
     // 每个 thread 有自己的环境表：实测别的 state 访问不到主 VM 上的接口，
     // 所以必须【给每个 thread 的 L 各注册一份】，不能只写主 VM。
-    // threadL 就是该 thread 的 lua_State*（LuaExposureLibrary::Register 的唯一参数）。
-    if (threadL) {
-        const int topBefore = LuaGetTopImpl(threadL);
-        RunGlobalScriptsFor(threadL);
-        const int now = LuaGetTopImpl(threadL);
+    // threadL 就是该 thread 的 lua_State*（AppLuaDBLibrary::Register 的第一个参数）。
+    (void)mainL;   // 主 VM 的 state 不能用来挂插件全局（见函数头说明）
+    if (threadState) {
+        const int topBefore = LuaGetTopImpl(threadState);
+        RunGlobalScriptsFor(threadState);
+        const int now = LuaGetTopImpl(threadState);
         if (now > topBefore) {
-            LuaPopImpl(threadL, now - topBefore);
+            LuaPopImpl(threadState, now - topBefore);
         }
     }
-    if (g_origLuaExposureRegister) {
-        return g_origLuaExposureRegister(threadL);
+    if (g_origLuaDBRegister) {
+        return g_origLuaDBRegister(mainL, threadState);
     }
     return 0;
 }
 
 // ==== EnsureGlobalScriptHooksInstalled ====
-// 把 LuaExposureLibrary::Register 挂进统一站点表（与 GameCore 的两个脚本钩同构，目标是 exe 域）。
+// 把 AppLuaDBLibrary::Register 挂进统一站点表（与 GameCore 的两个脚本钩同构，目标是 exe 域）。
 // 幂等：站点表本身就是账本，重复调用只是复用同一站点、刷新跳板。
 static void EnsureGlobalScriptHooksInstalled() {
     // 不因"插件登记表为空"提前返回：Loader 自身的 DllLoader 表也走这条链路，
     // 在没装任何插件时同样必须挂钩子。
-    void* target = LoaderCore::ResolveExeTarget(kExeLuaExposureRegister, 1);
+    void* target = LoaderCore::ResolveExeTarget(kExeLuaDBRegister, 1);
     if (!target) {
-        Logger::Log("EnsureGlobalScriptHooksInstalled: LuaExposureLibrary::Register not found");
+        Logger::Error("EnsureGlobalScriptHooksInstalled: AppLuaDBLibrary::Register not found");
         return;
     }
     if (HookEngine::InstallLoaderDetourOnSite(target,
-            reinterpret_cast<void*>(&Hook_LuaExposureRegister),
-            reinterpret_cast<void**>(&g_origLuaExposureRegister), "GlobalScript")) {
-        Logger::Log("EnsureGlobalScriptHooksInstalled: hooked LuaExposureLibrary::Register at %p", target);
+            reinterpret_cast<void*>(&Hook_LuaDBRegister),
+            reinterpret_cast<void**>(&g_origLuaDBRegister), "GlobalScript")) {
+        Logger::Log("EnsureGlobalScriptHooksInstalled: hooked AppLuaDBLibrary::Register at %p", target);
     } else {
-        Logger::Log("EnsureGlobalScriptHooksInstalled: install failed at %p "
+        Logger::Error("EnsureGlobalScriptHooksInstalled: install failed at %p "
                     "(target held by another detour?)", target);
     }
 }
@@ -1117,7 +1135,7 @@ namespace {
 int ReadBoolArg(void* L, const char* fnName) {
     const int t = LuaTypeImpl(L, 1);
     if (t != 1 /*LUA_TBOOLEAN*/) {
-        Logger::Log("DllLoader.%s: argument is not boolean (type=%d), ignored", fnName, t);
+        Logger::Warn("DllLoader.%s: argument is not boolean (type=%d), ignored", fnName, t);
         return -1;
     }
     return LuaToBooleanImpl(L, 1) ? 1 : 0;
@@ -1210,7 +1228,7 @@ void ExposeLoaderLuaGlobals(void* L) {
 
 // ==== EnsureLoaderLuaGlobalsInstalled ====
 // 让 Loader 自己的 Lua 表在没有插件的情况下也能挂上：只负责把
-// LuaExposureLibrary::Register 的 detour 装好（钩子装上后每个新 thread 都会触发）。
+// AppLuaDBLibrary::Register 的 detour 装好（钩子装上后每个新 thread 都会触发）。
 // 由阶段 A 的 WorkerMain 主动调用一次；插件注册路径同样会调（幂等）。
 void EnsureLoaderLuaGlobalsInstalled() {
     EnsureGlobalScriptHooksInstalled();
@@ -1245,7 +1263,7 @@ void RunGlobalScriptsFor(void* L) {
         if (callbackGuard) {
             CallScriptGlobalsSafe(entry.fn, L);
         } else {
-            Logger::Log("RunGlobalScripts: skipped for inactive owner=%ls", entry.owner.c_str());
+            Logger::Warn("RunGlobalScripts: skipped for inactive owner=%ls", entry.owner.c_str());
         }
     }
 }
@@ -1339,7 +1357,7 @@ void __fastcall DetourPushNoManager(hks::lua_State* L, int stackOffset) {
     for (size_t i = 0; i < methods.size(); ++i) {
         PluginInFlight::Owner* owner = i < methodOwners.size() ? methodOwners[i] : nullptr;
         if (!PushStoredMethodIfActive(L, methods[i], owner, stackOffset)) {
-            Logger::Log("DetourPushNoManager<%d>: skipped %s (owner=%ls inactive)",
+            Logger::Warn("DetourPushNoManager<%d>: skipped %s (owner=%ls inactive)",
                 I, methods[i].exposedName.c_str(), methods[i].owner.c_str());
         }
     }
@@ -1364,7 +1382,7 @@ void __fastcall DetourPushWithManager(void* manager, hks::lua_State* L, int stac
     for (size_t i = 0; i < methods.size(); ++i) {
         PluginInFlight::Owner* owner = i < methodOwners.size() ? methodOwners[i] : nullptr;
         if (!PushStoredMethodIfActive(L, methods[i], owner, stackOffset)) {
-            Logger::Log("DetourPushWithManager<%d>: skipped %s (owner=%ls inactive)",
+            Logger::Warn("DetourPushWithManager<%d>: skipped %s (owner=%ls inactive)",
                 I, methods[i].exposedName.c_str(), methods[i].owner.c_str());
         }
     }
@@ -1412,21 +1430,21 @@ int FindOrAllocWithManagerSlot(void* target) {
 static void WarnHksImportMissing(const char* name) {
     static std::atomic<int> s_warned{ 0 };
     if (s_warned.fetch_add(1, std::memory_order_relaxed) < 10) {
-        Logger::Log("HookAPI lua wrapper unavailable (HavokScript import missing): %s", name);
+        Logger::Error("HookAPI lua wrapper unavailable (HavokScript import missing): %s", name);
     }
 }
 
 // ==== ValidateLuaState ====
 static bool ValidateLuaState(void* L, const char* apiName) {
     if (L) return true;
-    Logger::Log("%s rejected: lua_State is null", apiName ? apiName : "Lua API");
+    Logger::Error("%s rejected: lua_State is null", apiName ? apiName : "Lua API");
     return false;
 }
 
 // ==== ValidateLuaCString ====
 static bool ValidateLuaCString(const char* value, const char* apiName) {
     if (value) return true;
-    Logger::Log("%s rejected: string argument is null", apiName ? apiName : "Lua API");
+    Logger::Error("%s rejected: string argument is null", apiName ? apiName : "Lua API");
     return false;
 }
 
@@ -1492,7 +1510,7 @@ static bool FormatLuaString(char* buffer, size_t capacity, const char* format, v
     if (!ValidateLuaCString(format, apiName)) return false;
     const int result = _vsnprintf_s(buffer, capacity, _TRUNCATE, format, args);
     if (result < 0) {
-        Logger::Log("%s rejected: invalid or oversized format result", apiName);
+        Logger::Error("%s rejected: invalid or oversized format result", apiName);
         return false;
     }
     return true;
@@ -1708,18 +1726,23 @@ void LuaPushLightUserDataImpl(void* L, void* ptr) {
 // ==== LocalizationLookupImpl ====
 void* LocalizationLookupImpl(void* outStr, const char* key) {
     if (!outStr || !key || !Localization::LookupPtr) {
-        Logger::Log("LocalizationLookup: invalid args or LookupPtr not ready");
+        Logger::Error("LocalizationLookup: invalid args or LookupPtr not ready");
         return nullptr;
     }
     auto* result = reinterpret_cast<Localization::String*>(outStr);
     auto* ans = Localization::LookupPtr(result, key);
     if (!ans) {
-        Logger::Log("LocalizationLookup: failed for key=%s", key);
+        Logger::Error("LocalizationLookup: failed for key=%s", key);
     }
     return reinterpret_cast<void*>(ans);
 }
 
 // ==== LogImpl ====
+// 插件日志统一带 [PluginName] 前缀，便于从混杂输出里分离来源。
+//
+// 名字来源：_ReturnAddress() 落在插件自己的模块里（插件经函数指针表调本入口），
+// 按模块反查插件表拿 displayName。查不到（Loader 自身或其他非插件调用方）
+// 就退化成不带前缀 —— 绝不因为取不到名字而吞日志。
 void LogImpl(const char* format, ...) {
     if (!format) return;
     char buffer[2048];
@@ -1727,7 +1750,22 @@ void LogImpl(const char* format, ...) {
     va_start(args, format);
     _vsnprintf_s(buffer, sizeof(buffer), _TRUNCATE, format, args);
     va_end(args);
-    Logger::Log("%s", buffer);
+
+    const void* callerAddress = _ReturnAddress();
+    std::string pluginName;
+    if (callerAddress) {
+        HMODULE module = nullptr;
+        if (GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCWSTR>(callerAddress), &module) && module) {
+            pluginName = PluginRegistry::ResolveDisplayNameByModule(module);
+        }
+    }
+    if (!pluginName.empty()) {
+        Logger::Log("[%s] %s", pluginName.c_str(), buffer);
+    } else {
+        Logger::Log("%s", buffer);
+    }
 }
 
 // ==== LuaPushCFunctionFieldImpl ====
@@ -1787,7 +1825,7 @@ void LocDestroyImpl(void* loc) {
 // ==== LocLookupImpl ====
 void* LocLookupImpl(void* loc, const char* key) {
     if (!loc || !key || !Localization::LookupPtr) {
-        Logger::Log("LocLookup: invalid args or LookupPtr not ready");
+        Logger::Error("LocLookup: invalid args or LookupPtr not ready");
         return nullptr;
     }
     return Localization::LookupPtr(reinterpret_cast<Localization::String*>(loc), key);
@@ -1828,7 +1866,7 @@ void* GetPlayerImpl(int playerId) {
     if (!PluginDomain::RequireGameCoreOwner(_ReturnAddress(), "GetPlayer")) return nullptr;
     auto fn = ResolveEditPlayer();
     if (!fn) {
-        Logger::Log("GetPlayer: symbol missing");
+        Logger::Error("GetPlayer: symbol missing");
         return nullptr;
     }
     // 对局开始前 ms_pkCurrentGame 尚未初始化，引擎 EditPlayer 会
@@ -1836,7 +1874,7 @@ void* GetPlayerImpl(int playerId) {
     __try {
         return fn(playerId);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        Logger::Log("GetPlayer: engine call failed (game not started?)");
+        Logger::Error("GetPlayer: engine call failed (game not started?)");
         return nullptr;
     }
 }
@@ -1884,7 +1922,7 @@ uint32_t MakeHashImpl(const char* str) {
     // 之后读的就只有探针已证明可读的那 len 个字节——野指针/未终止串不会把游戏带崩。
     size_t len = 0;
     if (!PluginBoundary::TryStrLenRaw(str, PluginBoundary::kMaxPluginString, len)) {
-        Logger::Log("MakeHash rejected: string pointer unreadable or unterminated %p "
+        Logger::Error("MakeHash rejected: string pointer unreadable or unterminated %p "
                     "(span limit=%zu)", str, PluginBoundary::kMaxPluginString);
         return 0;
     }
@@ -1946,7 +1984,7 @@ void* InstallPushMethodsNoManager(void* target, const std::vector<StoredLuaMetho
     // 站点持有唯一记录，state.base = 站点跳板（origSlot）。
     if (!HookEngine::InstallLoaderDetourOnSite(target, NoManagerDetourTable[slot],
                                    reinterpret_cast<void**>(&state.base), "PushMethods")) {
-        Logger::Log("InstallPushMethodsNoManager: install detour failed (target held by another owner?)");
+        Logger::Error("InstallPushMethodsNoManager: install detour failed (target held by another owner?)");
         state = NoManagerHookSlot{};
         return nullptr;
     }
@@ -1990,7 +2028,7 @@ void* InstallPushMethodsWithManager(void* target, const std::vector<StoredLuaMet
     // 同 NoManager：站点是唯一的 MinHook 账本，state.base = 站点跳板（origSlot）。
     if (!HookEngine::InstallLoaderDetourOnSite(target, WithManagerDetourTable[slot],
                                    reinterpret_cast<void**>(&state.base), "PushMethods")) {
-        Logger::Log("InstallPushMethodsWithManager: install detour failed (target held by another owner?)");
+        Logger::Error("InstallPushMethodsWithManager: install detour failed (target held by another owner?)");
         state = WithManagerHookSlot{};
         return nullptr;
     }
@@ -2077,6 +2115,33 @@ bool IsGameCorePhaseReady() {
 
 void SetGameCorePhaseReady(bool ready) {
     g_gameCorePhaseReady.store(ready, std::memory_order_release);
+}
+
+// ==== InvokeGameEventForLoader ====
+// Loader 自己投递一次 GameEvent。与插件路径的区别只有"身份"这一段：
+//
+//   TriggerGameEventImpl 会先 _ReturnAddress() 反查调用方，再要求调用方是
+//   已跟踪的 GameCore 插件（RequireGameCoreOwner），然后按 owner 匹配事件；
+//   Loader 内建 effect（EffectRegistry）没有插件身份，走那条路必被拒。
+//
+// 这里【不做 owner 判定、也不查注册表】：name / pushFn 都由 Loader 自己给出，
+// 注册表只是 TriggerGameEventImpl 用来找 pushFn 的，我们已经有 pushFn 了。
+//
+// 其余部分与插件路径完全一致 —— 尤其是 GameCore 锁协议和 Lua 栈清理：
+// 直接复用 GameEventInvokeLua（内含 SEH 兜底 + try/catch 隔离）。
+bool InvokeGameEventForLoader(const char* name, GameEventPushFn pushFn, const void* payload) {
+    if (!name || !*name || !pushFn) {
+        Logger::Error("InvokeGameEventForLoader rejected: bad args name=%p pushFn=%p",
+            static_cast<const void*>(name), reinterpret_cast<const void*>(pushFn));
+        return false;
+    }
+    // name 由 Loader 提供（静态/字面量），但调用方也可能传插件侧内存，仍按锁外抄写处理。
+    std::string nameCopy;
+    if (!PluginBoundary::CopyCString(name, nameCopy) || nameCopy.empty()) {
+        Logger::Error("InvokeGameEventForLoader rejected: name pointer unreadable");
+        return false;
+    }
+    return GameEventInvokeLua(nameCopy.c_str(), pushFn, payload);
 }
 
 }  // namespace ScriptBridge

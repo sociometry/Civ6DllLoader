@@ -3,7 +3,7 @@
 // 两部分：
 //  1) ExtractResources：把 RCDATA 内嵌的 Civ6DllLoader_FrontEndUI.{lua,xml} 释放到
 //     <exe目录>\Civ6DllLoader\（文件已存在则跳过，用户可在磁盘编辑）。
-//  2) Install：MinHook detour MainMenuState::LoadUI（RVA 0x8AB40）。主菜单 FrontEnd
+//  2) Install：MinHook detour MainMenuState::LoadUI（RVA 0x89F80）。主菜单 FrontEnd
 //     context 就绪后：
 //       a) 注入根容器 context（Civ6DllLoader/Civ6DllLoader_FrontEndUI，lua 留空），
 //          挂到 FrontEnd 下（其 xml 的 Name = AdditionalFrontEndUI）；
@@ -21,6 +21,7 @@
 #include "Runtime.h"
 #include "LoaderCore.h"
 #include "../common/Logger.h"
+#include "BootGuard.h"
 #include "../common/Profiler.h"
 #include "../common/EnabledMods.h"
 #include "ScriptBridge.h"
@@ -55,18 +56,12 @@ constexpr const wchar_t* kExtractDir = L"Civ6DllLoader";
 constexpr const wchar_t* kUiBaseName = L"Civ6DllLoader/Civ6DllLoader_FrontEndUI";
 
 // ---- exe 域取址表（双版本）----
-// 生成命令：python tools/symdb.py aob --emit-cpp（重建符号库/游戏更新后重新生成）。
-constexpr char kAob_LoadUI_Dx11[] = "48 89 5C 24 08 57 48 83 EC 20 48 83 B9 30 02 00 00 00 48 8B F9 74 ?? E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 89 87 30 02 00 00 48 85 C0 74 ?? 48 8B 0D ?? ?? ?? ?? 48 8B D0 E8 DD";
-constexpr char kAob_LoadUI_Dx12[] = "48 89 5C 24 08 57 48 83 EC 20 48 83 B9 30 02 00 00 00 48 8B F9 74 ?? E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 89 87 30 02 00 00 48 85 C0 74 ?? 48 8B 0D ?? ?? ?? ?? 48 8B D0 E8 4D";
-constexpr char kAob_AllocLuaCtx_Dx11[] = "48 89 5C 24 08 57 48 83 EC 20 48 8B F9 E8 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 44 8B 05 ?? ?? ?? ?? 45 85 C0 74 ?? 48 8B 05 ?? ?? ?? ?? 41 FF C8 4A 8B 1C C0 FF 05 ?? ?? ?? ?? 44 89 05 4B";
-constexpr char kAob_AllocLuaCtx_Dx12[] = "48 89 5C 24 08 57 48 83 EC 20 48 8B F9 E8 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 44 8B 05 ?? ?? ?? ?? 45 85 C0 74 ?? 48 8B 05 ?? ?? ?? ?? 41 FF C8 4A 8B 1C C0 FF 05 ?? ?? ?? ?? 44 89 05 9B";
-constexpr char kAob_ChangeParent[] = "48 85 D2 74 ?? 48 89 5C 24 08 57 48 83 EC 20 48 8B D9 48 8B FA 48 8B 49 58 48 85 C9 74 ?? 48 8B 01 48 8B D3 FF 90 D0 00 00 00 48 8B 07 48 8B D3 48 8B CF FF 50 48 48 8B CF E8 ?? ?? ?? ?? 84 C0";
-constexpr char kAob_DestroyChild[] = "40 57 48 83 EC 20 48 8B F9 48 8B 49 08 48 85 C9 74 ?? 48 8B 41 38 44 8B 41 48 48 89 5C 24 30 33 DB 48 89 74 24 38 8B 71 48 4E 8D 0C C0 49 3B C1 74 ?? 48 39 10 74 ?? FF C3 48 83 C0 08 49 3B C1";
+// 函数取址只写 RVA，由 SymbolMatch 矫正；数据槽定位仍需 AOB（见 kAob_UIManager）。
 
-constexpr HookInfoExe kExeLoadUI = { HookRva(0x8AB40, kAob_LoadUI_Dx11), HookRva(0x8B080, kAob_LoadUI_Dx12) };
-constexpr HookInfoExe kExeAllocLuaCtx = { HookRva(0x7A500, kAob_AllocLuaCtx_Dx11), HookRva(0x7A9B0, kAob_AllocLuaCtx_Dx12) };
-constexpr HookInfoExe kExeChangeParent = { HookRva(0x8707D0, kAob_ChangeParent), HookRva(0x872550, kAob_ChangeParent) };
-constexpr HookInfoExe kExeDestroyChild = { HookRva(0x871410, kAob_DestroyChild), HookRva(0x873190, kAob_DestroyChild) };
+constexpr HookInfoExe kExeLoadUI = { HookRva(0x89CD0), HookRva(0x8ACB0) };
+constexpr HookInfoExe kExeAllocLuaCtx = { HookRva(0x798D0), HookRva(0x7A6A0) };
+constexpr HookInfoExe kExeChangeParent = { HookRva(0x870C00), HookRva(0x873230) };
+constexpr HookInfoExe kExeDestroyChild = { HookRva(0x871840), HookRva(0x873E70) };
 // ForgeUI::UIManager 全局指针槽：| 分指令段，xx = disp32（ResolveDataByAob 解出实际地址）。
 constexpr char kAob_UIManager[] = "48 8B 0D xx xx xx xx | E8 ?? ?? ?? ?? 48 89 87 30 02 00 00";
 
@@ -246,18 +241,18 @@ void ExtractOne(HMODULE module, int id, const wchar_t* fileName) {
 
     std::vector<uint8_t> data;
     if (!ReadResourceData(module, id, data)) {
-        Logger::Log("UiInject: RCDATA %d 读取失败", id);
+        Logger::Error("UiInject: RCDATA %d 读取失败", id);
         return;
     }
     if (!CreateDirectoryW(subdir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
-        Logger::Log("UiInject: 创建目录 %ls 失败 err=%lu", subdir.c_str(), GetLastError());
+        Logger::Error("UiInject: 创建目录 %ls 失败 err=%lu", subdir.c_str(), GetLastError());
         return;
     }
     if (exists) {
         if (ReplaceWholeFile(target, data.data(), data.size())) {
             Logger::Log("UiInject: 覆盖 %ls (%zu bytes)", fileName, data.size());
         } else {
-            Logger::Log("UiInject: 覆盖 %ls 失败 err=%lu", fileName, GetLastError());
+            Logger::Error("UiInject: 覆盖 %ls 失败 err=%lu", fileName, GetLastError());
         }
         return;
     }
@@ -266,7 +261,7 @@ void ExtractOne(HMODULE module, int id, const wchar_t* fileName) {
     } else if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES) {
         // 与前面那次存在性检查之间被别的进程抢先创建：语义上等同"已存在则跳过"。
     } else {
-        Logger::Log("UiInject: 写 %ls 失败 err=%lu", fileName, GetLastError());
+        Logger::Error("UiInject: 写 %ls 失败 err=%lu", fileName, GetLastError());
     }
 }
 
@@ -304,7 +299,7 @@ std::vector<std::wstring> FindModUiFiles() {
     std::vector<std::wstring> out;
     const EnabledMods::Snapshot snap = EnabledMods::Load();
     if (!snap.ok) {
-        Logger::Log("UiInject: EnabledMods 不可用（%s），跳过所有 Mod UI",
+        Logger::Error("UiInject: EnabledMods 不可用（%s），跳过所有 Mod UI",
                     snap.error.empty() ? "unknown" : snap.error.c_str());
         return out;
     }
@@ -373,7 +368,7 @@ __declspec(noinline) void* CallAllocateContextSafe(AllocLuaContextFn fn, void* m
     __try {
         return fn(mgr);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        Logger::Log("UiInject: AllocateControl 异常（已捕获）");
+        Logger::Error("UiInject: AllocateControl 异常（已捕获）");
         return nullptr;
     }
 }
@@ -384,7 +379,7 @@ __declspec(noinline) bool CallChangeParentSafe(ChangeParentFn fn, void* child, v
         fn(child, parent);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        Logger::Log("UiInject: ChangeParent 异常（已捕获）");
+        Logger::Error("UiInject: ChangeParent 异常（已捕获）");
         return false;
     }
 }
@@ -395,7 +390,7 @@ __declspec(noinline) bool CallDestroyChildSafe(DestroyChildFn fn, void* parent, 
         fn(parent, child);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        Logger::Log("UiInject: DestroyChild 异常（已捕获），保留 context 等待重试");
+        Logger::Error("UiInject: DestroyChild 异常（已捕获），保留 context 等待重试");
         return false;
     }
 }
@@ -416,7 +411,7 @@ __declspec(noinline) bool CallLuaInitSafe(LuaInitFn fn, void* ctx, const wchar_t
         fn(ctx, baseName);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        Logger::Log("UiInject: LuaContext Initialize 异常（%ls，已捕获）", baseName);
+        Logger::Error("UiInject: LuaContext Initialize 异常（%ls，已捕获）", baseName);
         return false;
     }
 }
@@ -439,13 +434,13 @@ void* InjectSingleContext(const UiApi& api, void* mgr, void* parent,
         if (CallDestroyChildSafe(api.destroyChild, parent, ctx) && outAllocated) {
             *outAllocated = nullptr;
         }
-        Logger::Log("UiInject: ChangeParent 失败（%ls）", baseName);
+        Logger::Error("UiInject: ChangeParent 失败（%ls）", baseName);
         return nullptr;
     }
 
     void* vt = nullptr;
     if (!ReadPointerSafe(ctx, &vt)) {
-        Logger::Log("UiInject: LuaContext 虚表读取失败（%ls）", baseName);
+        Logger::Error("UiInject: LuaContext 虚表读取失败（%ls）", baseName);
         if (CallDestroyChildSafe(api.destroyChild, parent, ctx) && outAllocated) {
             *outAllocated = nullptr;
         }
@@ -537,7 +532,7 @@ void InjectFrontEndUi(void* state) {
         api.destroyChild = reinterpret_cast<DestroyChildFn>(destroyAddr);
     }
     if (!api.destroyChild) {
-        Logger::Log("UiInject: DestroyChild 不可用，跳过注入并保留刷新请求");
+        Logger::Error("UiInject: DestroyChild 不可用，跳过注入并保留刷新请求");
         g_refreshRequested.store(true, std::memory_order_release);
         return;
     }
@@ -561,6 +556,10 @@ void InjectFrontEndUi(void* state) {
         return;
     }
     g_rootContext = rootCtx;
+
+    // 主菜单的 UI 已经挂上去了 —— 用户马上就能看到 loader 设置面板，
+    // 从这里往后就不再算"启动期"了（BootGuard 关闭监控窗口并清零计数）。
+    BootGuard::MarkReady();
 
     // 4) 遍历启用 Mod 的目录树，加载 FrontEndUI_*.xml，挂到根容器下
     const std::vector<std::wstring> modUis = FindModUiFiles();
@@ -586,7 +585,7 @@ void RunInjectionSafely(void* state) {
         // 已登记的 root 会在下一次刷新通过 DestroyChild 回收；单个 context
         // 的分配、挂载、初始化异常则由各自的安全调用负责清理或保留登记。
         g_refreshRequested.store(true, std::memory_order_release);
-        Logger::Log("UiInject: 注入异常（已捕获），降级");
+        Logger::Warn("UiInject: 注入异常（已捕获），降级");
     }
     g_injectionInProgress.store(false, std::memory_order_release);
 }
@@ -620,7 +619,7 @@ bool UiInject::Install() {
 
     MH_STATUS st = MH_Initialize();
     if (st != MH_OK && st != MH_ERROR_ALREADY_INITIALIZED) {
-        Logger::Log("UiInject: MH_Initialize failed: %s", MH_StatusToString(st));
+        Logger::Error("UiInject: MH_Initialize failed: %s", MH_StatusToString(st));
         return false;
     }
 
@@ -634,12 +633,12 @@ bool UiInject::Install() {
 
     st = MH_CreateHook((LPVOID)loadUiAddr, &LoadUiDetour, (LPVOID*)&g_origLoadUI);
     if (st != MH_OK) {
-        Logger::Log("UiInject: LoadUI MH_CreateHook failed: %s", MH_StatusToString(st));
+        Logger::Error("UiInject: LoadUI MH_CreateHook failed: %s", MH_StatusToString(st));
         return false;
     }
     st = MH_EnableHook((LPVOID)loadUiAddr);
     if (st != MH_OK) {
-        Logger::Log("UiInject: LoadUI MH_EnableHook failed: %s", MH_StatusToString(st));
+        Logger::Error("UiInject: LoadUI MH_EnableHook failed: %s", MH_StatusToString(st));
         MH_RemoveHook((LPVOID)loadUiAddr);
         return false;
     }

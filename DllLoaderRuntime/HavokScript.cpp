@@ -129,7 +129,7 @@ hks_lua_nextType next;
 		pushlightuserdataReal = ResolveFirst<hksi_lua_pushlightuserdataType>(
 			hksDll, kPushLightUserDataCandidates, _countof(kPushLightUserDataCandidates));
 		if (!pushlightuserdataReal) {
-			Logger::Log("InitHavokScript: no pushlightuserdata export; raw-stack fallback (offset-locked)");
+			Logger::Warn("InitHavokScript: no pushlightuserdata export; raw-stack fallback (offset-locked)");
 		}
 	}
 
@@ -198,15 +198,15 @@ hks_lua_nextType next;
 		if (hksDll == NULL) {
 			// 不打 GetLastError：GetModuleHandle 失败不保证设置 last error。
 			// 此时所有导入指针本来就是 nullptr，不需要额外清理。
-			Logger::Log("HavokScript_FinalRelease.dll not found; lua API unavailable");
+			Logger::Error("HavokScript_FinalRelease.dll not found; lua API unavailable");
 			return false;
 		}
 		InitHavokScriptImports(hksDll);
 		if (!g_missingImports.empty()) {
 			for (const auto& name : g_missingImports) {
-				Logger::Log("HavokScript missing import: %s", name.c_str());
+				Logger::Error("HavokScript missing import: %s", name.c_str());
 			}
-			Logger::Log("InitHavokScript: %zu import(s) missing; lua API degraded",
+			Logger::Warn("InitHavokScript: %zu import(s) missing; lua API degraded",
 				g_missingImports.size());
 			return false;
 		}

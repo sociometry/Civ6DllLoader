@@ -155,4 +155,15 @@ void EnsureLoaderLuaGlobalsInstalled();
 // 鉴权会静默失效（不报错，只是认不出插件）。故单独列出，保留该限定符。
 __declspec(noinline) bool TriggerGameEventImpl(const char* name, const void* payload);
 
+// Loader 自己投递一次 GameEvent（不经过插件 owner 门）。
+//
+// 为什么需要它：TriggerGameEventImpl 用 _ReturnAddress() 反查调用方，Loader 自己调
+// 会被 RequireGameCoreOwner 拒绝；而 RegisterGameEventImpl 同样要求调用方是被跟踪的
+// GameCore 插件。Loader 内建 effect（EffectRegistry）需要投递事件，但没有"插件身份"。
+//
+// 语义：直接对主 lua_State 执行 GameEvents[name].Call(pushFn 压的 args)，
+// 锁协议与 GameEventInvokeLuaImpl 完全一致（HasGameCoreLock/Release/GetGameCoreLock）。
+// **不需要事先注册** —— 注册表只是 TriggerGameEventImpl 找 pushFn 用的，这里直接给。
+bool InvokeGameEventForLoader(const char* name, GameEventPushFn pushFn, const void* payload);
+
 }  // namespace ScriptBridge

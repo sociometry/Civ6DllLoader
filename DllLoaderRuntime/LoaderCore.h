@@ -27,9 +27,16 @@ enum class PluginCategory {
     GameCore, // Plugins\GameCore\*.dll：GameCore::LoadDLL 成功后加载（阶段 B）
 };
 
-// 阶段 A 基础初始化（工作线程内调用）：Logger::Init(L"Civ6DllLoader_Loader.log")
-// + VerifyHookApiTableProtection + PdataMatch::Init（含给当前 exe 建 pdata 表）+ Runtime::InitMinHook。
-// 实现于 RuntimeEntry.cpp。
+// 符号匹配（工作线程内调用，**必须在自更新之后、一切实际功能之前**）：
+// SymbolMatch::Init（加载 sidecar）+ 为三个映像（当前 exe / 另一个 exe 变体 /
+// GameCore XP2）各建一张矫正表，一律读磁盘文件而不是已加载模块。
+// 匹配期间挂起其他线程、日志走旁路（见 SymbolMatch.cpp 的 EnterMatchExclusive），
+// 匹配完写缓存后进程直接退出，不恢复线程。
+// 返回 false 表示至少有一个映像没建好（该映像本次会话不可矫正）。
+bool InitSymbolMatch();
+
+// 阶段 A 其余基础初始化：Logger::Init + VerifyHookApiTableProtection + Runtime::InitMinHook。
+// 符号表已由 InitSymbolMatch 建好。
 void InitEarly();
 
 // Loader 自身模块句柄（winmm.dll；旧安装可能是 version.dll）。实现于 RuntimeEntry.cpp。
@@ -58,9 +65,9 @@ void VerifyHookApiTableProtection();
 
 // exe 域目标解析（loader 自身 hook 用；实现于 Civ6DLLHookLoaderAPI.cpp）：
 //  1) 变体由 CurrentExeImage 判定；未识别 -> nullptr；
-//  2) 有该变体 PdataMatch 上下文，或 exe PE 身份与版本锚一致 -> 走 HookInfo 主路径
-//     （RVA+pdata 矫正 / 名称 / vtable；AOB 兜底在 HookInfo 内部）；
-//  3) 无上下文且身份与锚不一致 -> 跳过 RVA 路径，只用 AOB 兜底；再失败 -> nullptr。
+//  2) 无该变体 SymbolMatch 上下文、且 exe PE 身份与版本锚不一致 -> nullptr；
+//  3) 否则走 HookInfo 主路径（RVA+pdata 矫正 / 名称 / vtable），失败即 nullptr。
+//  没有 AOB 兜底：定位与消歧都已内化到 SymbolMatch 的匹配阶段。
 //  全程走内部无锁工具表，不经过插件 HookAPI 表、不拿插件生命周期锁。
 void* ResolveExeTarget(const HookInfoExe& info, size_t span = 1);
 
