@@ -29,7 +29,7 @@ static bool EnsureRealGameCore() {
         GetProcAddress(g_realGameCore, "DllDestroyGameContext"));
 
     if (!base_DllCreateGameContext || !base_DllDestroyGameContext) {
-        Logger::Log("Real GameCore missing Create/Destroy exports");
+        Logger::Error("Real GameCore missing Create/Destroy exports");
         FreeLibrary(g_realGameCore);
         g_realGameCore = nullptr;
         base_DllCreateGameContext = nullptr;
@@ -75,12 +75,12 @@ extern "C" {
         if (ShellBootstrap::InstallLoaderIfMissing()) {
             Logger::Log("Loader present after installer (installed or already installed)");
         } else {
-            Logger::Log("Loader missing; install skipped or failed; continuing with stock GameCore only");
+            Logger::Error("Loader missing; install skipped or failed; continuing with stock GameCore only");
         }
 
         void* context = base_DllCreateGameContext();
         if (!context) {
-            Logger::Log("GameContext creation failed");
+            Logger::Error("GameContext creation failed");
         }
 
         return context;

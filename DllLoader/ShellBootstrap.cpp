@@ -87,12 +87,12 @@ bool RetireLegacyProxy(const std::wstring& legacyDll, const std::wstring& legacy
     }
     if (GetFileAttributesW(legacyOld.c_str()) != INVALID_FILE_ATTRIBUTES &&
         !DeleteFileW(legacyOld.c_str())) {
-        Logger::Log("InstallLoaderIfMissing: clear stale %ls failed err=%lu; legacy proxy kept",
+        Logger::Error("InstallLoaderIfMissing: clear stale %ls failed err=%lu; legacy proxy kept",
             legacyOld.c_str(), GetLastError());
         return false;
     }
     if (!MoveFileW(legacyDll.c_str(), legacyOld.c_str())) {
-        Logger::Log("InstallLoaderIfMissing: retire legacy proxy %ls failed err=%lu; "
+        Logger::Error("InstallLoaderIfMissing: retire legacy proxy %ls failed err=%lu; "
                     "both proxies exist, next session migrates the legacy one",
             legacyDll.c_str(), GetLastError());
         return false;
@@ -134,12 +134,12 @@ HMODULE LoadRealGameCore() {
                 if (HMODULE gameCore = LoadModuleFromPath(full)) {
                     return gameCore;
                 }
-                Logger::Log("LoadRealGameCore absolute failed: %ls (err=%lu)", full.c_str(), GetLastError());
+                Logger::Error("LoadRealGameCore absolute failed: %ls (err=%lu)", full.c_str(), GetLastError());
             }
         }
     }
 
-    Logger::Log("Failed to load real GameCore_XP2_FinalRelease.dll (err=%lu)", GetLastError());
+    Logger::Error("Failed to load real GameCore_XP2_FinalRelease.dll (err=%lu)", GetLastError());
     return nullptr;
 }
 
@@ -156,7 +156,7 @@ bool InstallLoaderIfMissing() {
     const std::wstring exePath = GetProcessExePath();
     const size_t slash = exePath.find_last_of(L"\\/");
     if (exePath.empty() || slash == std::wstring::npos) {
-        Logger::Log("InstallLoaderIfMissing: cannot resolve exe directory (path=%ls)", exePath.c_str());
+        Logger::Error("InstallLoaderIfMissing: cannot resolve exe directory (path=%ls)", exePath.c_str());
         return false;
     }
     const std::wstring exeDir = exePath.substr(0, slash);
@@ -195,14 +195,14 @@ bool InstallLoaderIfMissing() {
     }
 
     if (isDir) {
-        Logger::Log("InstallLoaderIfMissing: %ls is a directory; cannot install", proxyDll.c_str());
+        Logger::Error("InstallLoaderIfMissing: %ls is a directory; cannot install", proxyDll.c_str());
         return false;
     }
 
     // 存在但不是我们的 -> 接管（用与 runtime 侧自更新相同的原子替换流程），见下面 d 步。
     const bool foreignPresent = exists;
     if (foreignPresent) {
-        Logger::Log("InstallLoaderIfMissing: [WARN] %ls exists but is not Civ6DllLoader "
+        Logger::Error("InstallLoaderIfMissing: [WARN] %ls exists but is not Civ6DllLoader "
                     "(foreign winmm.dll proxy or unrelated file); will back it up and take over",
             proxyDll.c_str());
     }
@@ -212,7 +212,7 @@ bool InstallLoaderIfMissing() {
     // 正是"某些机器上 version.dll 代理不上"的那批机器，换 winmm.dll 才是修好它们的手段。
     uint32_t legacyVersion = 0;
     if (RuntimePackage::ProbeVersionIncludingLoaded(legacyDll, legacyVersion)) {
-        Logger::Log("InstallLoaderIfMissing: legacy proxy %ls is ours (v=0x%08X) but the engine did "
+        Logger::Error("InstallLoaderIfMissing: legacy proxy %ls is ours (v=0x%08X) but the engine did "
                     "not load it; installing %ls instead and retiring it",
             legacyDll.c_str(), legacyVersion, proxyDll.c_str());
     }
@@ -223,25 +223,25 @@ bool InstallLoaderIfMissing() {
     //    separate path from "plugins load only from enabled mods". Probe versions, elect the
     //    highest (tie -> lexicographically smaller path).
     const auto paths = ModScan::FindRuntimeCandidates();
-    Logger::Log("InstallLoaderIfMissing: found %zu runtime candidate(s)", paths.size());
+    Logger::Error("InstallLoaderIfMissing: found %zu runtime candidate(s)", paths.size());
 
     std::vector<RuntimeCandidate> ranked;
     ranked.reserve(paths.size());
     for (const auto& path : paths) {
         uint32_t version = 0;
         if (!RuntimePackage::ProbeVersion(path, version)) continue;
-        Logger::Log("InstallLoaderIfMissing: candidate %ls version=0x%08X", path.c_str(), version);
+        Logger::Error("InstallLoaderIfMissing: candidate %ls version=0x%08X", path.c_str(), version);
         ranked.push_back(RuntimeCandidate{path, version});
     }
 
     if (ranked.empty()) {
         // No usable candidate -> silent + log only (never a message box).
-        Logger::Log("InstallLoaderIfMissing: no usable Civ6DllLoader.runtime.dll found; loader stays missing");
+        Logger::Error("InstallLoaderIfMissing: no usable Civ6DllLoader.runtime.dll found; loader stays missing");
         return false;
     }
     std::sort(ranked.begin(), ranked.end(), BetterThan);
     const std::wstring& bestPath = ranked.front().path;
-    Logger::Log("InstallLoaderIfMissing: elected %ls (version=0x%08X)", bestPath.c_str(), ranked.front().version);
+    Logger::Error("InstallLoaderIfMissing: elected %ls (version=0x%08X)", bestPath.c_str(), ranked.front().version);
 
     // d. 复制到 exe-dir\winmm.tmp，再原子替换成 winmm.dll，然后提示。
     //    替换的两种入口：
@@ -256,17 +256,17 @@ bool InstallLoaderIfMissing() {
     //    备份名沿用自更新那套 winmm_Old.dll，语义统一：它只是"被顶掉的旧文件"，
     //    进程内不会被任何人加载（游戏只按名字导入 winmm.dll），需要时由用户自行取用。
     if (!RuntimePackage::StageCandidate(bestPath, proxyTmp, ranked.front().version)) {
-        Logger::Log("InstallLoaderIfMissing: staging failed for %ls", bestPath.c_str());
+        Logger::Error("InstallLoaderIfMissing: staging failed for %ls", bestPath.c_str());
         return false;
     }
 
     if (foreignPresent) {
         if (!RuntimePackage::PublishStaged(proxyTmp, proxyDll, proxyOld)) {
-            Logger::Log("InstallLoaderIfMissing: takeover of foreign winmm.dll failed; "
+            Logger::Error("InstallLoaderIfMissing: takeover of foreign winmm.dll failed; "
                         "original file left in place (or restored)");
             return false;
         }
-        Logger::Log("InstallLoaderIfMissing: took over foreign winmm.dll "
+        Logger::Error("InstallLoaderIfMissing: took over foreign winmm.dll "
                     "(previous file moved to %ls)", proxyOld.c_str());
     } else {
         // 首次安装：目录里没有 winmm.dll，用不带备份的发布（MoveFileW，不覆盖已有文件）。
@@ -286,7 +286,7 @@ bool InstallLoaderIfMissing() {
         L"Civ6 DLL Loader",
         MB_OK | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND);
     if (!RestartGame::LaunchAndExit()) {
-        Logger::Log("InstallLoaderIfMissing: restart failed err=%lu; session continues", GetLastError());
+        Logger::Error("InstallLoaderIfMissing: restart failed err=%lu; session continues", GetLastError());
     }
 
     s_installed = true;
