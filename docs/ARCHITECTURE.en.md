@@ -1585,38 +1585,7 @@ Performance (16 MB `.text`, `--max-len 64`): **~8.5 ms per site**. Two optimizat
 same address, the long window's candidates are a subset of the short window's — so the seed is scanned once and then filtered
 per window, instead of rescanning the whole section for each length.
 
-### 7.8 Toolchain: `tools/remap.py` (batch RVA relocation)
-
-After a game update the functions in the exe move as a block and every RVA you wrote down is stale. This tool takes
-"the RVA's instruction plus the next few instructions" from the old build as a fingerprint, finds the same instruction
-in the new build, and derives the new RVA.
-
-```text
-python tools/remap.py --exe-old OLD.exe --exe NEW.exe --rva 0x9404F2 0x940542
-python tools/remap.py --exe-old OLD.exe --exe NEW.exe --rva -   # read from stdin
-```
-
-**The fingerprint uses a loose mask**: every disp / imm is wildcarded, only opcode / modrm / registers are kept.
-Cross-version location relies on the *sequence of instructions*, not on how a single instruction is masked — a data-section
-address moves while a struct offset does not, and single-instruction bytes cannot tell the two apart. Window sizes are tried
-longest first (28 / 20 / 14 … instructions): long ones are more selective, short ones tolerate edited code.
-
-**Sibling functions are matched by ordinal**: `AddRefIB/SPI/VB` are byte-identical apart from one global pointer, so once
-the disp32 is wildcarded the fingerprints are the same. The tool therefore compares ordinals: if the fingerprint hits N
-places in the old build and M in the new one, both sorted by RVA, and the old anchor is the K-th old hit, then the K-th new
-hit is the answer. N != M is reported as "ordinals do not line up, needs a human".
-
-**`delta` is recomputed from the old build** rather than taken as input: `delta = rva - anchor`, and after locating the new
-anchor `new_rva = new_anchor + delta`, with a check that the new instruction kept its length and that delta still falls
-inside it.
-
-It prints only, never writes a file. Measured on 51 sites: **9.5 s**, all successful with a uniform displacement. The output
-ends with a **displacement histogram**: nearly every site should share one displacement, and an outlier is suspect.
-
-Division of labour with `aobgen.py`: `aobgen check --cross` only **reports** whether an AOB still resolves in another build,
-while `remap.py` **computes the new RVA**.
-
-### 7.9 Toolchain: `rva_to_symbol` (RVA ↔ symbol)
+### 7.8 Toolchain: `rva_to_symbol` (RVA ↔ symbol)
 
 Covers **the three images gamecore / dx11 / dx12**: each image's symbol table is compressed into one zlib blob, and the Rust
 side `include_bytes!` embeds it into the exe at **compile time** — the deliverable is still a single file, and a query only
@@ -1640,7 +1609,7 @@ the forward table (fetch the `Entry` by RVA, then confirm the name resolves back
 
 ---
 
-### 7.10 Civ6SDK: the typed binding layer (a downstream consumer)
+### 7.9 Civ6SDK: the typed binding layer (a downstream consumer)
 
 `rva_to_symbol` answers "name ↔ address"; turning an address into "a method you can call directly" is the job of
 `include/Civ6SDK/` in the **other repository**, Civ6DllMods. The relationship is **consumption, not dependency** —
