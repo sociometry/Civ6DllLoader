@@ -109,7 +109,7 @@ bool ProbeVersion(const std::wstring& path, uint32_t& outVersion) {
     FileHandle file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
     if (file.get() == INVALID_HANDLE_VALUE || !ProbeLocked(file.get(), path, outVersion, false)) {
-        Logger::Log("RuntimePackage: rejected candidate (x64 DLL/version resource required): %ls", path.c_str());
+        Logger::Error("RuntimePackage: rejected candidate (x64 DLL/version resource required): %ls", path.c_str());
         return false;
     }
     return true;
@@ -137,7 +137,7 @@ bool StageCandidate(const std::wstring& source, const std::wstring& staged, uint
     uint32_t actualVersion = 0;
     if (input.get() == INVALID_HANDLE_VALUE || !ProbeLocked(input.get(), source, actualVersion, false) ||
         actualVersion != expectedVersion) {
-        Logger::Log("RuntimePackage: candidate changed or invalid before staging: %ls", source.c_str());
+        Logger::Error("RuntimePackage: candidate changed or invalid before staging: %ls", source.c_str());
         return false;
     }
     if (!DeleteIfPresent(staged)) return false;
@@ -164,7 +164,7 @@ bool StageCandidate(const std::wstring& source, const std::wstring& staged, uint
     uint32_t stagedVersion = 0;
     if (!copied || !ProbeVersion(staged, stagedVersion) || stagedVersion != expectedVersion) {
         DeleteFileW(staged.c_str());
-        Logger::Log("RuntimePackage: staging failed: %ls", staged.c_str());
+        Logger::Error("RuntimePackage: staging failed: %ls", staged.c_str());
         return false;
     }
     return true;
@@ -175,7 +175,7 @@ bool PublishStaged(const std::wstring& staged, const std::wstring& installed,
     if (backup.empty()) {
         // 首次安装不覆盖扫描期间由其它安装者创建的 winmm.dll。
         if (MoveFileW(staged.c_str(), installed.c_str())) return true;
-        Logger::Log("RuntimePackage: initial publish failed err=%lu", GetLastError());
+        Logger::Error("RuntimePackage: initial publish failed err=%lu", GetLastError());
         DeleteFileW(staged.c_str());
         return false;
     }
@@ -184,7 +184,7 @@ bool PublishStaged(const std::wstring& staged, const std::wstring& installed,
     // "winmm.dll 不存在"的窗口：进程恰好在此被杀/断电，磁盘上就只剩 winmm_Old.dll，
     // 下次启动 exe 的静态导入只能回退到 System32 的系统 winmm.dll，loader 静默消失一个会话。
     if (!DeleteIfPresent(backup)) {
-        Logger::Log("RuntimePackage: stale backup cleanup failed err=%lu", GetLastError());
+        Logger::Error("RuntimePackage: stale backup cleanup failed err=%lu", GetLastError());
         DeleteFileW(staged.c_str());
         return false;
     }
@@ -194,7 +194,7 @@ bool PublishStaged(const std::wstring& staged, const std::wstring& installed,
         return true;
     }
     const DWORD replaceError = GetLastError();
-    Logger::Log("RuntimePackage: ReplaceFileW failed err=%lu; falling back to rename dance", replaceError);
+    Logger::Error("RuntimePackage: ReplaceFileW failed err=%lu; falling back to rename dance", replaceError);
 
     // 回退路径：ReplaceFileW 在"被替换文件正被映射为映像"等场合会被拒
     //（ShellBootstrap 接管外来 winmm.dll 时确实会走到），此时退回两步改名：
@@ -202,7 +202,7 @@ bool PublishStaged(const std::wstring& staged, const std::wstring& installed,
     // 连恢复都失败时保留两份完整文件（见下），绝不删掉唯一的旧副本。
     // backup 已在上面清掉，不会撞名字。
     if (!MoveFileW(installed.c_str(), backup.c_str())) {
-        Logger::Log("RuntimePackage: backup failed err=%lu", GetLastError());
+        Logger::Error("RuntimePackage: backup failed err=%lu", GetLastError());
         DeleteFileW(staged.c_str());
         return false;
     }
@@ -210,10 +210,10 @@ bool PublishStaged(const std::wstring& staged, const std::wstring& installed,
     const DWORD publishError = GetLastError();
     if (MoveFileW(backup.c_str(), installed.c_str())) {
         DeleteFileW(staged.c_str());
-        Logger::Log("RuntimePackage: publish failed err=%lu; previous DLL restored", publishError);
+        Logger::Error("RuntimePackage: publish failed err=%lu; previous DLL restored", publishError);
     } else {
         // 恢复也失败时保留两份完整文件，供下次启动/人工恢复，绝不删掉唯一旧副本。
-        Logger::Log("RuntimePackage: publish failed err=%lu; restore failed err=%lu; backup=%ls staged=%ls",
+        Logger::Error("RuntimePackage: publish failed err=%lu; restore failed err=%lu; backup=%ls staged=%ls",
             publishError, GetLastError(), backup.c_str(), staged.c_str());
     }
     return false;

@@ -190,7 +190,7 @@ void FilterAndDedupByFileVersion(std::vector<std::wstring>& paths) {
             break;
         case PluginVersion::DecisionKind::DroppedNoVersion:
             // 失败即关闭：没有版本号的插件不参与加载。
-            Logger::Log("Rejected plugin (no VERSIONINFO file version resource): %s",
+            Logger::Error("Rejected plugin (no VERSIONINFO file version resource): %s",
                 WideToNarrow(decision.path).c_str());
             break;
         case PluginVersion::DecisionKind::DroppedLowerVersion:
@@ -236,7 +236,7 @@ void FilterByEnabledMods(std::vector<std::wstring>& paths, const char* what) {
     const EnabledMods::Snapshot snap = EnabledMods::Load();
     if (!snap.ok) {
         // 拿不到启用集 = 没有任何 Mod 被确认启用。失败即关闭：一个都不加载。
-        Logger::Log("WARN EnabledMods unavailable (%s); loading no %s",
+        Logger::Error("EnabledMods unavailable (%s); loading no %s",
             snap.error.empty() ? "unknown" : snap.error.c_str(), what);
         paths.clear();
         return;
@@ -252,7 +252,7 @@ void FilterByEnabledMods(std::vector<std::wstring>& paths, const char* what) {
             filtered.push_back(path);
             continue;
         }
-        Logger::Log("Skipping disabled/absent mod %s: %s", what, WideToNarrow(path).c_str());
+        Logger::Warn("Skipping disabled/absent mod %s: %s", what, WideToNarrow(path).c_str());
     }
     paths.swap(filtered);
 }

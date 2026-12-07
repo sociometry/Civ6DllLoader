@@ -4,11 +4,13 @@
 #include <shlobj.h>
 #include <cstdio>
 #include <cstdarg>
+#include <atomic>
 #include <chrono>
 #include <iomanip>
+#include <string>
+#include <vector>
 #include <mutex>
 #include <sstream>
-#include <string>
 #pragma comment(lib, "Shell32.lib")
 
 static FILE* gLogFile = nullptr;
@@ -92,7 +94,7 @@ void Logger::Init(const wchar_t* logFileName, bool alsoOutputDebug) {
     gLogPath = ResolveLogPath(logFileName);
     // Truncate once per Civ6 process; append across frontend↔ingame / GameCore reloads.
     const bool truncate = ClaimFirstOpenThisProcess(logFileName);
-    FILE* opened = _wfsopen(gLogPath.c_str(), truncate ? L"w" : L"a", _SH_DENYWR);
+    FILE* opened = _wfsopen(gLogPath.c_str(), truncate ? L"w" : L"a", _SH_DENYNO);
     if (opened) {
         setvbuf(opened, nullptr, _IONBF, 0);
         OutputDebugStringW((L"[DllLoader] log -> " + gLogPath + L"\n").c_str());
@@ -120,19 +122,20 @@ void Logger::Shutdown() {
     }
 }
 
-void Logger::Log(const char* format, ...) {
+// Log / Warn / Error 的共同实现：prefix 为 nullptr 时不加级别前缀。
+// 前缀只影响行首文本，其余（时间戳、互斥、OutputDebugString）完全一致。
+static void LogLine(const char* prefix, const char* format, va_list args) {
     char buffer[2048];
-    va_list args;
-    va_start(args, format);
     vsnprintf_s(buffer, sizeof(buffer), _TRUNCATE, format, args);
-    va_end(args);
 
     std::ostringstream out;
     auto now = std::chrono::system_clock::now();
     auto t = std::chrono::system_clock::to_time_t(now);
     tm local{};
     localtime_s(&local, &t);
-    out << "[" << std::put_time(&local, "%H:%M:%S") << "] " << buffer << "\n";
+    out << "[" << std::put_time(&local, "%H:%M:%S") << "] ";
+    if (prefix) out << prefix;
+    out << buffer << "\n";
 
     const std::string line = out.str();
     // 只有这一段碰共享状态：格式化与小字符串都在本线程自己的存储里。
@@ -142,4 +145,25 @@ void Logger::Log(const char* format, ...) {
         fflush(gLogFile);
     }
     if (gUseDebugOutput) OutputDebugStringA(line.c_str());
+}
+
+void Logger::Log(const char* format, ...) {
+    va_list args;
+    va_start(args, format);
+    LogLine(nullptr, format, args);
+    va_end(args);
+}
+
+void Logger::Warn(const char* format, ...) {
+    va_list args;
+    va_start(args, format);
+    LogLine("[WARN] ", format, args);
+    va_end(args);
+}
+
+void Logger::Error(const char* format, ...) {
+    va_list args;
+    va_start(args, format);
+    LogLine("[ERROR] ", format, args);
+    va_end(args);
 }

@@ -1,5 +1,12 @@
 #pragma once
 
+// ---------------------------------------------------------------------------
+// 本文件有两份拷贝，必须保持字节一致：
+//   Civ6DllLoader/common/HookAPI.h     （loader 侧，编译进 runtime）
+//   Civ6DllMods/include/HookAPI.h      （插件侧，三个 recipe 共用）
+// 改一处必须同步另一处。两边路径不共享是有意的：两个仓库要能各自签出编译。
+// ---------------------------------------------------------------------------
+
 #include <Windows.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -109,7 +116,8 @@ typedef struct HookImageInfo {
 } HookImageInfo;
 
 // ---- 通用取址描述（不限映像；exe 域配 HookInfoExe 二选一）----
-// 三种取址方式，各自可附带一条 AOB 兜底（仅主路径失败时使用；命中处即地址）：
+// 三种取址方式，全部经 SymbolMatch 矫正。没有 AOB 兜底 —— 定位与消歧都已内化到
+// 匹配阶段（容器里带函数体指纹 / call 序号 / 引用字符串）：
 //   kHookInfoRva    : rva（走 pdata 矫正，语义同 ResolveByRva）
 //   kHookInfoVTable : vtableName + 槽序号（0,1,2...，同 ResolveByVTable）
 //   kHookInfoName   : 符号名（demangled / mangled 均可，同 ResolveByName）
@@ -126,8 +134,9 @@ typedef struct HookInfoVTableRef {
 
 typedef struct HookInfo {
     HookInfoKind kind;
-    const char*  aob;     // 可选：AOB（语法同 ResolveByPattern）
-    uint32_t     index;   // AOB 多命中时选第几个（1 起；0 视为默认 1）
+    // 只描述「怎么找到它」：RVA / vtable 槽 / 符号名。
+    // AOB、vice 约束、期望字符串都不在这里 —— 那三样已经内化到 SymbolMatch 的匹配阶段
+    // （容器里有函数体指纹、call 序号、引用字符串），运行时由 CorrectRva 统一矫正并确认。
     union {
         uintptr_t         rva;
         HookInfoVTableRef vtable;
@@ -214,6 +223,166 @@ typedef struct HookContext {
 //
 // 【顺序即布局】loader 的 g_hookApi 用位置初始化，本清单顺序必须与它一致；
 // 追加入口只可在末尾追加（docs/ARCHITECTURE.md §10.2）。
+// 【槽位】：引擎只硬依赖 effect 虚表的三个槽，其余留空即可。
+//   [0] Initialize (EffectParameters const&)                 —— 工厂 Create 内部
+//   [5] Apply (shared_ptr<IModifierObject> const&, int run)  —— DynamicModifier::ApplyEffect
+//   [6] Remove(shared_ptr<IModifierObject> const&, int run)  —— DynamicModifier::RemoveEffect
+//
+// 插件直接坐在 [5]/[6] 上（**不是**原版的槽 12/13）。原版里"把 shared_ptr 转成实体"
+// 这件事分两套写法：A 类（UnitEffect 等 11 族）在 [5] 里 QI 后尾调用 [12]，
+// 尾调用只传 (this, entity)，run 在转发中丢失；B 类（例：AdjustImprovementProperty）
+// 把同样的转换内联在自己的 [5] 里做完。**转换本身每个 effect 都要做，区别只在写在哪。**
+// 站在 [5] 上对所有族一致，run 也不会再丢。
+//
+// 【转换由 Loader 做】：插件在 subjects[] 里声明要哪些接口，Loader 在进 Apply 之前
+// 逐个 QI 好，把结果按原顺序放进 ModifierSubjects。插件侧不出现 QueryInterface /
+// -8 偏移 / 哨兵值判断。原版每个 effect 只硬编码一个 GUID（它们的 effect 通常只对
+// 一种对象有效），这里换成数组。
+//
+// 常见接口 GUID 直接用 Civ6SDK/Common/Guid.h 的 Guids::kPlotInterface 等常量。
+// 这些 UUID 不在 symdb 里，存引擎 .rdata 的绝对地址换版本就会指错地方。
+//
+// 为什么是数组：同一个壳可能同时响应多个 GUID。Objects::Improvement 的构造
+// （RVA 0x68CF40）挂了六个子对象 ——
+//   +0x0F0 ICity / +0x100 IImprovement / +0x110 IPlot
+//   +0x120 IPlayer / +0x130 ITeam / +0x140 IGame
+// 而挂在 TraitModifiers 上的同一个 Modifier，subject 是 Objects::Player，
+// 只响应其中三个。插件靠 values[i].ok 分辨自己这次挂在什么上。
+typedef struct ModifierEffectSubject {
+    // 16 字节接口 UUID。指向插件模块里的常量（不要存引擎 .rdata 的地址，
+    // 那些不在 symdb 里，换版本就指错地方）。
+    // 常见值见下方注释里的 GUID 表，或直接用 Civ6SDK/Common/Guid.h 的常量。
+    const void* guid;
+} ModifierEffectSubject;
+
+// 单个 QI 结果。
+//
+// values[i] 与 desc.subjects[i] 一一对应，所以【不需要】再带一份 guid ——
+// 插件自己知道第 i 项声明的是哪个接口，直接用下标判断即可。
+typedef struct ModifierSubjectValue {
+    // QI 命中的接口子对象基址（= QueryInterface 返回值 - 8）；未命中为 nullptr。
+    //
+    // ⚠ 调用接口方法时 this 必须是【这个值】，不是壳基址。
+    //   反汇编：Objects::Improvement::GetPlot 读 [rcx+0x40]，子对象在壳 +0x110，
+    //   真实字段才在 +0x150。传壳基址会读到无关内存。
+    void* iface;
+} ModifierSubjectValue;
+
+// 传给 Apply / Remove 的 subject 集合。
+// values[i] 与 desc.subjects[i] 一一对应，count == desc.subjectCount。
+// values[i].iface == nullptr 表示该接口 QI 失败（这次没挂在这种对象上）。
+#define HOOK_MAX_SUBJECTS 8
+typedef struct ModifierSubjects {
+    uint32_t             count;
+    uint32_t             _reserved;
+    ModifierSubjectValue values[HOOK_MAX_SUBJECTS];
+} ModifierSubjects;
+
+typedef struct ModifierEffectDesc {
+    // sizeof(ModifierEffectDesc)。Loader 据此判断 ABI 版本，
+    // 将来追加字段时传小值的旧插件仍可用。
+    uint32_t structSize;
+
+    // SQL 里 KIND_EFFECT 的类型名，例如 "EFFECT_MY_THING"。最长 95 字节。
+    const char* typeName;
+
+    // 每个实例的字节数（不含 shared_ptr 控制块，Loader 自己加 16）。
+    // 前 8 字节被 Loader 写成 vtable 指针，插件的数据从 +0x08 开始。
+    // 传 0 表示无状态，Loader 仍会分配 8 字节放 vtable。
+    uint32_t objectSize;
+
+    // ---- subject：要 Loader 转换哪些接口 ----
+    //
+    // 数组 + 个数（而不是变长指针）：固定 8 项 = 128 字节，本结构一次注册有效，
+    // 不值得为省这点空间引入生命周期问题。
+    //
+    // 填 0 个（subjectCount = 0）仍然合法：Apply 收到的 count 为 0。
+    // 传超过 8 个会被拒绝注册。
+    uint32_t               subjectCount;
+    uint32_t               _reserved;
+    ModifierEffectSubject  subjects[HOOK_MAX_SUBJECTS];
+
+    // self     : Loader 分配的对象基址（+0x00 是 vtable，不要覆盖）
+    // params   : EffectParameters*，**只在 Initialize 期间有效**
+    // subjects : 已转换好的接口集合，与 desc.subjects[] 逐项对应。
+    //            内容是引擎栈上的临时值，**只在本次调用期间有效**，
+    //            不要保存 iface 指针（ObjectPool 回收后会悬垂）。
+    // run      : DynamicModifier+0xE8 的运行计数器（不是回合号）
+    bool (*Initialize)(void* self, const void* params);
+    bool (*Apply)(void* self, const ModifierSubjects* subjects, int run);
+    bool (*Remove)(void* self, const ModifierSubjects* subjects, int run);
+
+    // 【可选】析构对象内部持有的资源。引擎的 shared_ptr 引用计数归零时，
+    // Loader 的强引用钩子会调到这里 —— 语义等价于 C++ 析构函数。
+    // 传 nullptr 表示对象的生命周期内不需要清理（只含 int / 枚举 / 定长数组）。
+    //
+    // 什么时候必须实现：
+    //   · 对象体内有 std::string / std::vector / std::map / shared_ptr 等有析构的成员
+    //   · 持有自己 new 出来的内存、系统句柄（HANDLE / FILE*）、锁、COM 引用
+    //   · 需要反注册的东西（消息订阅、事件监听器）
+    //
+    // 契约：
+    //   · self 是 Loader 分配的对象基址，**不要在这里 free(self) / delete self** ——
+    //     内存由 Loader 在弱引用归零时统一 _aligned_free。
+    //   · 只做"析构"。与 C++ 语义一致：**Initialize 返回 false 时不调用** ——
+    //     构造失败时析构函数不跑，清理由 Initialize 自己负责。
+    //   · 调用时机：引擎 shared_ptr 强引用归零（与 C++ 析构函数同义）。
+    //     此时对象已不再被任何 modifier 引用。
+    //   · 本回调是**插件的代码**。插件一定比 GameCore 后卸载，所以只要在
+    //     OnUnload 之前不主动卸载就不会悬垂；Loader 不做额外保护。
+    void (*Destroy)(void* self);
+} ModifierEffectDesc;
+
+// ---- 自定义 Requirement（机制层注册）----
+//
+// 与 ModifierEffectDesc 对称：插件只给「类型名 + 两个回调」，引擎侧那一套
+// （工厂对象、工厂虚表、实例虚表、shared_ptr 控制块）全由 Loader 代做。
+//
+// Loader 代做的部分（每个自定义 requirement 都一样，没必要让插件各写一遍）：
+//   · 工厂对象 + 6 个有效槽的工厂虚表：[1] GetTypeName / [3] Create / [5] ValidateDefinition，
+//     其余槽全部填 return_0 桩 —— **一个槽都不能留 null**：
+//     DatabaseWriter::WriteRequirementData 会 call 工厂虚表的 [2]（实测 0xC0000005）。
+//     实现铺满 7 格作防御；所谓"第 7 槽"其实是相邻 EffectFactory 表的 [0]。
+//   · 实例虚表：**[0]~[20] 由 Loader 逐槽自写**（纯偏移读写，不依赖原版函数），
+//     只把 [21] Initialize / [22] Test 指到插件的回调。含 4 个本构建无调用点的死槽
+//     [3] SetInstanceId / [11] Activate / [12] Deactivate / [20] ReturnZero —— 照样实现。
+//   · shared_ptr 控制块：16 字节头 + 2 槽自建虚表（_Destroy / _Delete_this），
+//     并在控制块与对象之间留一格放 Loader 自己的条目指针（插件看不到）。
+//   · 分配：等价引擎 operator_new 的 _aligned_malloc((n + 15) & ~15, 16)。
+//
+// 原生符号依赖只剩 4 条（结构性下限）：SimpleRequirement 的 ctor / Initialize /
+// 析构，以及 Registry<IRequirementFactory>::GetTypes。_Do_enable、基类虚表、
+// ArgumentProcessor 那几条都已自写替代。
+//
+// 插件私有数据从实例的 +0xA8 开始（sizeof(SimpleRequirement) 就是 0xA8，
+// 具体类的自有数据也都从这之后开始），长度由 objectSize 声明，初始为全 0。
+typedef struct RequirementDesc {
+    // sizeof(RequirementDesc)，兼作 ABI 哨兵。
+    uint32_t structSize;
+
+    // SQL 里 Requirements.RequirementType 的名字，例如 "REQUIREMENT_MY_THING"。最长 95 字节。
+    // ValidateDefinition 会拿它和定义里 TypeId 的哈希对账，对不上就不实例化。
+    const char* typeName;
+
+    // 插件私有数据字节数（0 = 只用基类）。数据在实例 +0xA8 处，Create 时已清零。
+    uint32_t objectSize;
+    uint32_t _reserved;
+
+    // 槽 [21]。self = 实例；params = RequirementParameters*，**只在本次调用期间有效**。
+    // 返回 false = 定义无效，引擎会把这次 Create 记为失败，对象随即销毁。
+    // 这是**第一次 Evaluate 之前**唯一的初始化机会（Initialize 里紧接着就会 Test）。
+    bool (*Initialize)(void* self, const void* params);
+
+    // 槽 [22]。返回 RequirementState：0 = Met、1 = NotMet（2/3 是反向编码，
+    // 4 = Triggered 脉冲）。插件的 def 没开 IsInverse 时按 0 = Met 直写即可，
+    // 取反由引擎在 SetState 里按 def 的 IsInverse 再做一次。
+    int (*Evaluate)(void* self);
+
+    // 可选：强引用归零时调用（语义 = C++ 析构），此时对象字段仍完整。
+    // **不要在里面对 self 做释放**；Initialize 返回 false 时不会调用。
+    void (*Destroy)(void* self);
+} RequirementDesc;
+
 #define HOOK_API_LIST(X) \
     X(InstallHook, bool, (void* targetFunc, void* detour, void** original), kCommon) \
     X(BroadcastMessage, void, (const char* topic, const void* data, size_t len), kCommon) \
@@ -227,11 +396,11 @@ typedef struct HookContext {
     X(SendMessageTo, void, (const char* pluginName, const char* topic, const void* data, size_t len), kCommon) \
     X(IsImageLoaded, bool, (HookImageId image), kCommon) \
     X(GetImageInfo, bool, (HookImageId image, HookImageInfo* outInfo), kCommon) \
-    X(ResolveByRva, void*, (HookImageId image, uintptr_t rva, size_t span), kCommon) \
+    X(ResolveByRva, void*, (HookImageId image, uintptr_t rva), kCommon) \
     X(ResolveByName, void*, (HookImageId image, const char* name), kCommon) \
     /* ---- Image resolution extensions ---- \
        不修正 + 段限定：原始 RVA 直接解析（镜像相对或段相对），不走 pdata 矫正。 */ \
-    X(ResolveByRvaEx, void*, (HookImageId image, uintptr_t rva, size_t span, HookImageSection section), kCommon) \
+    X(ResolveByRvaEx, void*, (HookImageId image, uintptr_t rva, HookImageSection section), kCommon) \
     /* AOB 特征搜索：pattern 形如 "48 8B ?? ?? 74 ?? E8"（?? 通配符），在指定段搜第 index 个命中。 \
        每字节两字符：?? 整字节通配，4? / ?F 分别固定高/低半字节；十六进制字母大小写均可。 \
        字节间可用空格、Tab、逗号分隔或直接相连；格式错误或未命中返回 nullptr。 \
@@ -441,7 +610,40 @@ typedef struct HookContext {
              ... LuaPop(L, 1); } \
        注意 value 必须由调用方弹出，next 自己不会弹它（否则遍历会跳项）。 \
        导入缺失时恒返回 0（表现为空表），不崩溃。 */ \
-    X(LuaNext, int, (void* L, int index), kCommon)
+    X(LuaNext, int, (void* L, int index), kCommon) \
+    /* ---- 自定义 Effect 注册（机制层）---- \
+       让 GameCore 插件注册自己的 EFFECT_*，不必自己逆向 effect 虚表 / 工厂对象 / \
+       shared_ptr 控制块的布局。Loader 代做这些，插件写三个必填回调 + 一个可选析构。 \
+       desc 是 ModifierEffectDesc（见本文件上方 C++ 区定义），字段： \
+         structSize  = sizeof(ModifierEffectDesc)，兼作 ABI 版本 \
+         typeName    = SQL 里 KIND_EFFECT 的名字（最长 95 字节） \
+         objectSize  = 每实例对象字节数；前 8 字节由 Loader 放 vtable，插件不要覆盖 \
+         subjectCount / subjects[] = 要 Loader 转换哪些接口（16 字节 GUID 数组，最多 8 个）。 \
+           Loader 在进 Apply 之前逐个 QueryInterface 好，插件侧不写 QI 逻辑 \
+         Initialize / Apply / Remove = 三个回调，**都必填**；Apply/Remove 收的是 \
+           const ModifierSubjects*（已转换好的接口集合），不是 shared_ptr \
+         Destroy     = 【可选】析构对象内部持有的资源（string/vector/句柄/订阅）， \
+           强引用归零时调用，等价于 C++ 析构函数。对象是 POD 就传 nullptr。 \
+           **不要在里面 free/delete self** —— 内存由 Loader 统一释放。 \
+       为什么三个都必填：Initialize 拿到的 EffectParameters 是栈对象，返回即失效， \
+       插件必须自己决定抄走哪些参数；Apply/Remove 是业务语义，Loader 无法代劳， \
+       尤其 Remove —— 改状态的 effect 必须在这里做 Apply 的逆运算。 \
+       幂等：同名重复注册返回 true。失败返回 false 且不留半个注册。 \
+       调用时机：GameCore 映像 attach 之后（插件 OnLoad 里调即可）。 */ \
+    X(RegisterModifierEffect, bool, (const ModifierEffectDesc* desc), kGameCore) \
+    /* ---- 自定义 Requirement 注册（机制层，与上面的 Effect 对称）---- \
+       desc 是 RequirementDesc（见本文件上方 C++ 区定义），字段： \
+         structSize = sizeof(RequirementDesc)，兼作 ABI 哨兵 \
+         typeName   = SQL 里 Requirements.RequirementType（最长 95 字节） \
+         objectSize = 插件私有数据字节数，从实例 +0xA8 起；0 = 只用基类 \
+         Initialize / Evaluate = 槽 [21] / [22]，两个都必填 \
+         Destroy    = 【可选】析构插件自己的资源（等价 C++ 析构） \
+       幂等：同名重复注册返回 true。失败返回 false 且不留半个注册。 \
+       时机：必须在 OnLoad 里调 —— RequirementLibrary 构造时对 \
+       Registry<IRequirementFactory> 拍哈希快照，之后进去的工厂查不到。 \
+       **不要**把它跟 RegisterModifierEffect 的时机混为一谈：effect 的注册表 \
+       在工厂创建时才查，requirement 的库是一次性快照。 */ \
+    X(RegisterRequirement, bool, (const RequirementDesc* desc), kGameCore)
 
 // ---------------- 插件类别声明（编译期强制） ----------------
 // 成员生成依赖类别，所以这个检查必须出现在结构体【之前】。
@@ -565,93 +767,56 @@ inline bool HookAPI_RequireAll(const HookAPI* apiTable, M... members) {
     return apiTable != nullptr && ((apiTable->*members != nullptr) && ...);
 }
 
-
-template <typename T>
-T ResolveByName(HookAPI* apiTable, HookImageId image, const char* name) {
-    return reinterpret_cast<T>(apiTable->ResolveByName(image, name));
-}
-
-template <typename T>
-void InstallHook(HookAPI* apiTable, LPVOID pTarget, LPVOID pDetour, T** ppOriginal) {
-    apiTable->InstallHook(pTarget, pDetour, reinterpret_cast<LPVOID*>(ppOriginal));
-}
-
-template <typename T>
-T ResolveByRva(HookAPI* apiTable, HookImageId image, uintptr_t rva, size_t span = 1) {
-    return reinterpret_cast<T>(apiTable->ResolveByRva(image, rva, span));
-}
-
-template <typename T>
-T ResolveByRvaEx(HookAPI* apiTable, HookImageId image, uintptr_t rva, HookImageSection section = kSectionImage, size_t span = 1) {
-    return reinterpret_cast<T>(apiTable->ResolveByRvaEx(image, rva, span, section));
-}
-
-template <typename T>
-T ResolveByPattern(HookAPI* apiTable, HookImageId image, const char* pattern,
-    HookImageSection section = kSectionImage, uint32_t index = 1) {
-    return reinterpret_cast<T>(apiTable->ResolveByPattern(image, pattern, section, index));
-}
-
-template <typename T>
-T ResolveByVTable(HookAPI* apiTable, HookImageId image, const char* vtableSymbol, uint32_t index) {
-    return reinterpret_cast<T>(apiTable->ResolveByVTable(image, vtableSymbol, index));
-}
-
 // ---------------- HookInfo 取址工具（header-only，只组合 HookAPI 既有入口，不占 ABI 字段）----------------
 
-static constexpr HookInfo HookRva(uintptr_t rva, const char* aob = nullptr,
-    uint32_t index = 1) {
+static constexpr HookInfo HookRva(uintptr_t rva) {
     HookInfo info{};
     info.kind = kHookInfoRva;
-    info.aob = aob;
-    info.index = index;
     info.u.rva = rva;
     return info;
 }
 
-static constexpr HookInfo HookVTable(const char* vtableName, uint32_t slotIndex,
-    const char* aob = nullptr, uint32_t index = 1) {
+static constexpr HookInfo HookVTable(const char* vtableName, uint32_t slotIndex) {
     HookInfo info{};
     info.kind = kHookInfoVTable;
-    info.aob = aob;
-    info.index = index;
     info.u.vtable.vtableName = vtableName;
     info.u.vtable.slotIndex = slotIndex;
     return info;
 }
 
-static constexpr HookInfo HookName(const char* name, const char* aob = nullptr,
-    uint32_t index = 1) {
+static constexpr HookInfo HookName(const char* name) {
     HookInfo info{};
     info.kind = kHookInfoName;
-    info.aob = aob;
-    info.index = index;
     info.u.name = name;
     return info;
 }
 
-// 解析一条 HookInfo：主路径（Rva / VTable / Name）失败时，若有 aob 则按 index 兜底定位。
-static inline void* ResolveByHookInfo(HookAPI* apiTable, HookImageId image, const HookInfo& info,
-    size_t span = 1) {
+// AOB 联立解法的 header 包装（表项 ResolveAobGlobal 的 inline 调用点）。
+
+
+// 前置声明：定义在本函数之后（ResolveDataByAob 复用 ResolveByPattern 解 disp32）。
+static inline void* ResolveDataByAob(HookAPI* apiTable, HookImageId image, const char* aob,
+    uint32_t index);
+
+// 解析一条 HookInfo：只走主路径（Rva / VTable / Name），全部经 SymbolMatch 矫正。
+// 不再有 AOB 兜底 —— 定位与消歧都已内化到匹配阶段，这里再搜一遍只是重复开销。
+static inline void* ResolveByHookInfo(HookAPI* apiTable, HookImageId image, const HookInfo& info) {
     if (!apiTable) return nullptr;
-    void* result = nullptr;
     switch (info.kind) {
         case kHookInfoRva:
-            if (info.u.rva != 0) result = apiTable->ResolveByRva(image, info.u.rva, span);
+            if (info.u.rva != 0) return apiTable->ResolveByRva(image, info.u.rva);
             break;
         case kHookInfoVTable:
             if (info.u.vtable.vtableName && *info.u.vtable.vtableName)
-                result = apiTable->ResolveByVTable(image, info.u.vtable.vtableName, info.u.vtable.slotIndex);
+                return apiTable->ResolveByVTable(image, info.u.vtable.vtableName, info.u.vtable.slotIndex);
             break;
         case kHookInfoName:
-            if (info.u.name && *info.u.name) result = apiTable->ResolveByName(image, info.u.name);
+            if (info.u.name && *info.u.name) return apiTable->ResolveByName(image, info.u.name);
             break;
         default:
             break;
     }
-    if (!result && info.aob && *info.aob)
-        result = apiTable->ResolveByPattern(image, info.aob, kSectionText, info.index);
-    return result;
+    return nullptr;
 }
 
 // 当前进程 exe 的镜像 id（Dx11 / Dx12；未识别 = kHookImageInvalid）。内部细节，不写进文档。
@@ -666,11 +831,11 @@ static inline HookImageId HookCurrentExeImage(HookAPI* apiTable) {
     return kHookImageInvalid;
 }
 
-static inline void* ResolveByHookInfoExe(HookAPI* apiTable, const HookInfoExe& info, size_t span = 1) {
+static inline void* ResolveByHookInfoExe(HookAPI* apiTable, const HookInfoExe& info) {
     const HookImageId image = HookCurrentExeImage(apiTable);
     if (image == kHookImageInvalid) return nullptr;
     return ResolveByHookInfo(apiTable, image,
-        image == kHookImageExeDx12 ? info.dx12 : info.dx11, span);
+        image == kHookImageExeDx12 ? info.dx12 : info.dx11);
 }
 
 static inline bool HookAobIsHex(char c) {
@@ -773,7 +938,6 @@ static inline void* ResolveDataByAob(HookAPI* apiTable, HookImageId image, const
 }
 
 #endif
-
 // Recommended plugin exports (not required beyond OnLoad).
 // extern "C" __declspec(dllexport) int  OnLoad(HookContext* ctx);   // return 0 = init failed
 // extern "C" __declspec(dllexport) void OnUnload();
@@ -786,4 +950,3 @@ static inline void* ResolveDataByAob(HookAPI* apiTable, HookImageId image, const
 //   return 1;   // initialization succeeded
 // This is how a plugin built from a newer header detects an older runtime instead of
 // reading past the end of the table. The table itself is read-only - writing to it faults.
-
