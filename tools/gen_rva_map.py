@@ -19,13 +19,15 @@ lzma-rs 解压要 ~120 ms，而 zlib（miniz_oxide）只要 ~25 ms —— 对一
 
 数据格式：{ "<rva>": {kind, demangled, mangled, vtable_xrefs[]}, ... }
 键为 "0x<大写十六进制>"；工具侧做小写归一化后精确查表。
+符号名 -> RVA 的反查索引不落盘：它只是把同一份数据的 demangled/mangled 反排一遍，
+单独存要再占 2.8 MB（体积翻倍），改由 rva_to_symbol 加载时现建。
 
 用法：
     python tools/gen_rva_map.py                 # 生成三个压缩包
     python tools/gen_rva_map.py --check         # 只核对已存在的产物是否需要更新
     python tools/gen_rva_map.py --image dx12    # 只生成一个
 
-生成后需要重新编译 rva_to_symbol（见 tools/build_rva_to_symbol.bat）。
+生成后需要重新编译 rva_to_symbol（见 tools/rva_to_symbol/build.bat）。
 """
 
 import argparse
@@ -55,15 +57,20 @@ def build_map(symdb_path: str) -> dict:
         data = json.load(f)
 
     rva_map = {}
-    # 第一遍：所有符号条目
+    str_table = data.get("strings", [])
+    # 第一遍：所有符号条目（strRefs 解析成实际字符串，供 CLI 显示/反查）
     for sym in data["symbols"]:
         rva = int(sym["rva"], 16)
-        rva_map[hexstr(rva)] = {
+        entry = {
             "kind": sym["kind"],
             "demangled": sym.get("demangled", ""),
             "mangled": sym.get("mangled", ""),
             "vtable_xrefs": [],
         }
+        refs = sym.get("strRefs")
+        if refs:
+            entry["strings"] = [str_table[i] for i in refs]
+        rva_map[hexstr(rva)] = entry
 
     # 第二遍：vtable 槽位引用挂到被引用的函数上
     for sym in data["symbols"]:
@@ -139,7 +146,7 @@ def main() -> int:
             continue
         rc |= gen_one(flag, json_name, out_name, image_id, label, args.check)
     if rc == 0 and not args.check:
-        print("\n下一步：tools/build_rva_to_symbol.bat 重新编译（数据是编译期嵌入的）")
+        print("\n下一步：tools/rva_to_symbol/build.bat 重新编译（数据是编译期嵌入的）")
     return rc
 
 
