@@ -13,7 +13,7 @@
     Shell      GameCore_XP2_Shell_FinalRelease.dll   首次安装用的薄壳
     Runtime    Civ6DllLoader.runtime.dll             真正的 Loader
     SDK        common/HookAPI.h                      插件 ABI 头
-    Tool       tools/rva_to_symbol.exe               RVA -> 符号名
+    Tool       tools/rva_to_symbol.exe               RVA <-> 符号名（含 check 互验）
 
 产物落在 dist/ 下：Civ6DllLoader-<ver>.zip
 Mods 侧有自己独立的打包脚本（Civ6DllMods/package_release.py）。
@@ -152,7 +152,7 @@ Global / GameCore 两个阶段加载插件，并提供主菜单设置面板。
     Binaries/Win64/GameCore_XP2_Shell_FinalRelease.dll   首次安装用的薄壳
     Binaries/Win64/Civ6DllLoader.runtime.dll             真正的 Loader
     SDK/HookAPI.h                                        插件 ABI 头（必须用这份）
-    Tools/rva_to_symbol.exe                              RVA -> 符号名查表
+    Tools/rva_to_symbol.exe                              RVA <-> 符号名查表（rva / symbol / check 三种模式）
 
 ## 安装
 
