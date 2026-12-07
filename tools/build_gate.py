@@ -105,25 +105,48 @@ def gate_dll_embedding():
     这个检查是被真实事故逼出来的：容器早已重建，但 DLL 因为 MSBuild 增量跳过了
     RC 编译，一直嵌着旧容器，而所有其它检查（容器 validate、匹配率）都照常通过。
     """
-    import struct
+    import struct, hashlib, lzma
     dll = os.path.join(ROOT, "x64", "Release", "Civ6DllLoader.runtime.dll")
     if not os.path.exists(dll):
         return None, "找不到 %s" % dll
     if not os.path.exists(COMMITTED_XP):
         return None, "找不到 %s" % COMMITTED_XP
+
+    def envelope_digest(buf, at):
+        """解出 C6XC 信封的内容并返回 (algo, 解压长度, 内容 sha256)。
+
+        只比 algo + 长度是不够的：同长度的陈旧容器、或载荷坏掉一个字节，
+        都能通过旧判据。这里必须比解压后的内容哈希。
+        """
+        if buf[at:at + 4] != b"C6XC":
+            return None
+        algo, orig = struct.unpack_from("<II", buf, at + 4)
+        if algo != 1:
+            return (algo, orig, None)   # 未知算法：只能比头
+        try:
+            raw = lzma.decompress(bytes(buf[at + 12:]), format=lzma.FORMAT_ALONE)
+        except Exception:
+            return (algo, orig, None)
+        return (algo, len(raw), hashlib.sha256(raw).hexdigest())
+
     xp = open(COMMITTED_XP, "rb").read()
-    if xp[:4] != b"C6XC":
+    want = envelope_digest(xp, 0)
+    if want is None:
         return None, ".xp 不是 C6XC 信封"
-    xp_algo, xp_orig = struct.unpack_from("<II", xp, 4)
+    if want[2] is None:
+        return None, ".xp 解压失败，无法取内容哈希（请先 validate）"
+
     blob = open(dll, "rb").read()
     pos = blob.find(b"C6XC")
     while pos > 0:
-        algo, orig = struct.unpack_from("<II", blob, pos + 4)
-        if algo == xp_algo and orig == xp_orig:
-            return True, "DLL 嵌入的容器与 .xp 一致（解压后 %d B）" % orig
+        got = envelope_digest(blob, pos)
+        if got and got[0] == want[0] and got[1] == want[1] and got[2] == want[2]:
+            return True, "DLL 嵌入的容器与 .xp 逐字节一致（解压 %d B, sha256 %s…）" % (
+                want[1], want[2][:16])
         pos = blob.find(b"C6XC", pos + 1)
-    return False, ("DLL 里找不到与 .xp 匹配的容器（.xp 解压后 %d B）——"
-                   "多半是 MSBuild 增量跳过了 RC 编译，需要 /t:Rebuild" % xp_orig)
+    return False, ("DLL 里找不到与 .xp 内容一致的容器（.xp 解压后 %d B, sha256 %s…）——"
+                   "多半是 MSBuild 增量跳过了 RC 编译，或嵌入的是同长度的旧容器；"
+                   "需要 /t:Rebuild" % (want[1], want[2][:16]))
 
 
 def gate_container(work, game_dir):

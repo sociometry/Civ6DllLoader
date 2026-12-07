@@ -527,8 +527,17 @@ def _pe_layout(path):
     opt_size = struct.unpack_from('<H', d, e + 20)[0]
     opt = e + 24
     image_size = struct.unpack_from('<I', d, opt + 56)[0]
-    magic = struct.unpack_from('<H', d, opt + 24)[0]
-    image_base = struct.unpack_from('<Q', d, opt + 24)[0] if magic == 0x20B else struct.unpack_from('<I', d, opt + 28)[0]
+    # Magic 就在 OptionalHeader 起点。早期版本误写成 opt+24（那是 ImageBase 的低 2 字节），
+    # 对 PE32+ 会读到 0 而落入 else 分支、把 image_base 解析成 1，
+    # 于是 build_mask 里「lea 指向 __ImageBase」的判据永不成立，跳转表的 disp32 不会被通配，
+    # AOB 会留下必配的绝对地址 —— 换版本整体平移后静默失效。
+    magic = struct.unpack_from('<H', d, opt)[0]
+    if magic == 0x20B:
+        image_base = struct.unpack_from('<Q', d, opt + 24)[0]
+    elif magic == 0x10B:
+        image_base = struct.unpack_from('<I', d, opt + 28)[0]
+    else:
+        raise Fatal("%s: OptionalHeader.Magic=0x%X 不是 PE32/PE32+" % (path, magic))
     sec = opt + opt_size
     text_rva = text_size = text_raw = 0
     floor = 0
