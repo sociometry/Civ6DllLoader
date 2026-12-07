@@ -4,7 +4,7 @@
 
 #include "../common/HookAPI.h"   // HookImageId
 
-namespace PdataMatch {
+namespace SymbolMatch {
     // 加载 sidecar：多模块容器 v1（Header + ModuleDesc[]，每个模块独立 pdata/符号/槽位/堆/AOB；
     // 单模块符号库也是它，moduleCount=1）。先读旁路文件 Civ6DllLoader.symdb.bin，再 RCDATA 资源 102。
     // 压缩信封 "C6XC"(algo 1=LZMA1) 可解；裸 "C6SD" 直接透传。
@@ -20,11 +20,38 @@ namespace PdataMatch {
     // imageId 取 HookImageId（1=ExeDx11, 2=ExeDx12, 5=GameCoreXP2）。
     bool BuildNewTable(uint32_t imageId, HMODULE target);
 
+    // 从磁盘映像建表（不依赖模块已加载、不受 MinHook/第三方补丁影响）。
+    // 启动时用它对 exe / 另一个 exe 变体 / GameCore 各建一张表并写缓存。
+    // path 是 PE 文件路径；映像视图会常驻到进程结束（ctx.newBase 指向它）。
+    bool BuildNewTableFromFile(uint32_t imageId, const wchar_t* path);
+
+    // 建表时用的那份磁盘映像的 (SizeOfImage, TimeDateStamp) 是否与给的一致。
+    // 用于进对局时确认"加载的 GameCore 就是启动时建表用的那个文件"。
+    bool MatchesDiskBuild(uint32_t imageId, uint32_t sizeOfImage, uint32_t timeDateStamp);
+
+    // 取走并清零"本次是否真的跑过跨版本匹配"的标志。
+    // true = 至少有一个映像走了完整管线（而不是命中缓存），此时缓存已被重写，
+    // 调用方应当关掉进程让用户带缓存重启。
+    bool ConsumeComputedCrossVersion();
+
     // 矫正 old_rva -> new_rva；无法矫正返回 0。
     uintptr_t CorrectRva(uint32_t imageId, uintptr_t oldRva);
 
     // 按名矫正（name 是 demangled 或 mangled 名）；无法矫正返回 0。
     uintptr_t CorrectByName(uint32_t imageId, const char* name);
+
+    // 崩溃栈显示反查： corrected 起点 ≤ rva 的最近 Function 符号（含跨版本矫正）。
+    // 命中返回 true，outStartRva=函数起点，outName 拷入 demangled（无则 mangled，可能为空串）。
+    // 仅崩溃路径调用：identical 构建逐条恒等比较，跨版本逐条查 map，性能可接受。
+    bool LookupFunctionByRva(uint32_t imageId, uintptr_t rva, uintptr_t& outStartRva,
+        char* outName, size_t nameCap);
+
+    // 取某个函数在符号库里记录的「引用的字符串」（按引用顺序）。
+    // rva 按【符号库坐标】解释（调用方默认它与符号库对齐，不做任何 old->new 映射）。
+    // 命中的字符串指针指向 Loader 内部存储，内容在容器未重载前稳定；outCount 写实际条数。
+    // 返回 false = 该映像无上下文 / 该 rva 无符号记录 / 该函数没有字符串记录。
+    bool GetFunctionStrings(uint32_t imageId, uintptr_t rva,
+        const char** out, uint32_t maxCount, uint32_t* outCount);
 
     // 按 vtable 符号名（demangled/mangled）查矫正后的 vtable RVA 与槽位数。
     bool CorrectVTableByName(uint32_t imageId, const char* name, uint32_t& outRva, uint32_t& outSlotCount);

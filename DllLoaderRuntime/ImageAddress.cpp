@@ -140,10 +140,9 @@ bool GetInfo(HookImageId image, HookImageInfo* outInfo) {
     return false;
 }
 
-void* ResolveByRva(HookImageId image, uintptr_t rva, size_t span) {
+void* ResolveByRva(HookImageId image, uintptr_t rva) {
     HookImageInfo info{ sizeof(HookImageInfo) };
-    if (!GetInfo(image, &info) || rva == 0 || span == 0 ||
-        rva >= info.imageSize || span > info.imageSize - rva) {
+    if (!GetInfo(image, &info) || rva == 0 || rva >= info.imageSize) {
         return nullptr;
     }
     return reinterpret_cast<void*>(info.base + rva);

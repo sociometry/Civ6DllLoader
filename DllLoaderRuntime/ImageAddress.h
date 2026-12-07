@@ -23,7 +23,10 @@ HookImageId LoadedGameCore();
 
 bool IsLoaded(HookImageId image);
 bool GetInfo(HookImageId image, HookImageInfo* outInfo);
-void* ResolveByRva(HookImageId image, uintptr_t rva, size_t span);
+// span 参数已移除：它原本只用于「写内存前确认剩余空间够」的范围校验，
+// 而真正写内存的 Patch 路径已有 IsRangeOpenToCaller 做整段校验，这里重复且
+// 容易误用（传 0 会被判非法，但 0 恰恰是「我只要地址」最自然的写法）。
+void* ResolveByRva(HookImageId image, uintptr_t rva);
 
 bool Contains(HookImageId image, const void* address);
 
