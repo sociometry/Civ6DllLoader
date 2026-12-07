@@ -98,7 +98,7 @@ std::vector<UserMod> CollectUserMods(const std::wstring& language) {
 
     const std::wstring dbPath = ModsSqlitePath();
     if (dbPath.empty()) {
-        Logger::Log("LoaderUsage: LocalAppData unavailable; mod list is empty");
+        Logger::Error("LoaderUsage: LocalAppData unavailable; mod list is empty");
         return out;
     }
     const std::string dbUtf8 = WideToUtf8(dbPath);
@@ -106,7 +106,7 @@ std::vector<UserMod> CollectUserMods(const std::wstring& language) {
 
     sqlite3* db = nullptr;
     if (sqlite3_open_v2(dbUtf8.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK || !db) {
-        Logger::Log("LoaderUsage: cannot open Mods.sqlite (%s)",
+        Logger::Error("LoaderUsage: cannot open Mods.sqlite (%s)",
             db ? sqlite3_errmsg(db) : "open failed");
         if (db) sqlite3_close(db);
         return out;
@@ -137,7 +137,7 @@ std::vector<UserMod> CollectUserMods(const std::wstring& language) {
 
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
-        Logger::Log("LoaderUsage: query failed (%s)", sqlite3_errmsg(db));
+        Logger::Error("LoaderUsage: query failed (%s)", sqlite3_errmsg(db));
         sqlite3_close(db);
         return out;
     }
@@ -193,14 +193,14 @@ bool UninstallSelf(HMODULE self, DWORD& outError) {
     std::wstring selfPath;
     if (!GetModulePath(self, selfPath)) {
         outError = GetLastError();
-        Logger::Log("LoaderUsage: GetModuleFileNameW failed err=%lu", outError);
+        Logger::Error("LoaderUsage: GetModuleFileNameW failed err=%lu", outError);
         return false;
     }
 
     const fs::path path(selfPath);
     if (_wcsicmp(path.filename().c_str(), CIV6_DLL_LOADER_PROXY_FILENAMEW) != 0) {
         // 开发期直接从 x64\\Release 载入，或从别的名字加载：拒绝，避免把开发产物改名。
-        Logger::Log("LoaderUsage: refusing to uninstall: own file is %ls, not %ls",
+        Logger::Error("LoaderUsage: refusing to uninstall: own file is %ls, not %ls",
             path.filename().c_str(), CIV6_DLL_LOADER_PROXY_FILENAMEW);
         outError = 0;
         return false;
@@ -210,7 +210,7 @@ bool UninstallSelf(HMODULE self, DWORD& outError) {
     // 残留的旧备份先清掉：它可能来自上次自更新/接管，删失败不阻断 —— 下面的 MoveFile
     // 会给出真正的失败原因（例如备份正被占用）。
     if (!DeleteFileW(oldPath.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) {
-        Logger::Log("LoaderUsage: clearing stale %ls failed err=%lu (continuing)",
+        Logger::Error("LoaderUsage: clearing stale %ls failed err=%lu (continuing)",
             oldPath.c_str(), GetLastError());
     }
 
@@ -218,7 +218,7 @@ bool UninstallSelf(HMODULE self, DWORD& outError) {
     // 不重启，本会话继续跑当前已映射的映像。
     if (!MoveFileW(path.c_str(), oldPath.c_str())) {
         outError = GetLastError();
-        Logger::Log("LoaderUsage: MoveFileW(%ls -> %ls) failed err=%lu",
+        Logger::Error("LoaderUsage: MoveFileW(%ls -> %ls) failed err=%lu",
             path.c_str(), oldPath.c_str(), outError);
         return false;
     }

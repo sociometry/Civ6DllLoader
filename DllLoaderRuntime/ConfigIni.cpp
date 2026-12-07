@@ -71,7 +71,7 @@ bool WriteFlag(const wchar_t* key, bool enabled, const wchar_t* path) {
     const wchar_t* value = enabled ? L"true" : L"false";
     const BOOL ok = WritePrivateProfileStringW(kSection, key, value, path);
     if (!ok) {
-        Logger::Log("ConfigIni: WritePrivateProfileStringW failed for %ls (err=%lu)",
+        Logger::Error("ConfigIni: WritePrivateProfileStringW failed for %ls (err=%lu)",
             key, GetLastError());
     }
     return ok != FALSE;
@@ -87,7 +87,7 @@ const std::wstring& CachedPath() {
     static const std::wstring path = [] {
         const std::wstring& dir = CachedExeDir();
         if (dir.empty()) {
-            Logger::Log("ConfigIni: GetModuleDirectory failed; config.ini unavailable");
+            Logger::Error("ConfigIni: GetModuleDirectory failed; config.ini unavailable");
             return std::wstring{};
         }
         return dir + L"\\" + kSubDir + L"\\" + kFileName;
@@ -142,7 +142,7 @@ bool EnsureExists() {
                 path.c_str(), ReadGlobalEnabled() ? 1 : 0, ReadGameCoreEnabled() ? 1 : 0,
                 debugLog ? 1 : 0, profiler ? 1 : 0);
         } else {
-            Logger::Log("ConfigIni: existing %ls; added missing key(s): %ls "
+            Logger::Error("ConfigIni: existing %ls; added missing key(s): %ls "
                 "(ENABLE_GLOBAL=%d ENABLE_GAMECORE=%d ENABLE_DEBUG_LOG=%d ENABLE_PROFILER=%d)",
                 path.c_str(), added.c_str(),
                 ReadGlobalEnabled() ? 1 : 0, ReadGameCoreEnabled() ? 1 : 0,

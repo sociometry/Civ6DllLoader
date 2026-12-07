@@ -37,7 +37,7 @@ bool FileExists(const std::wstring& path) {
 void MigrateIfLegacyProxy(HMODULE self) {
     std::wstring selfPath;
     if (!GetModulePath(self, selfPath)) {
-        Logger::Log("LegacyProxyMigration: GetModuleFileNameW failed err=%lu", GetLastError());
+        Logger::Error("LegacyProxyMigration: GetModuleFileNameW failed err=%lu", GetLastError());
         return;
     }
     const size_t slash = selfPath.find_last_of(L"\\/");
@@ -56,7 +56,7 @@ void MigrateIfLegacyProxy(HMODULE self) {
     //    删不掉也不影响迁移，留给下一次启动的清理段再试。
     const std::wstring legacyOld = exeDir + L"\\" CIV6_DLL_LOADER_LEGACY_PROXY_OLD_FILENAMEW;
     if (FileExists(legacyOld) && !DeleteFileW(legacyOld.c_str())) {
-        Logger::Log("LegacyProxyMigration: delete %ls failed err=%lu (ignored)", legacyOld.c_str(),
+        Logger::Error("LegacyProxyMigration: delete %ls failed err=%lu (ignored)", legacyOld.c_str(),
             GetLastError());
     }
 
@@ -83,7 +83,7 @@ void MigrateIfLegacyProxy(HMODULE self) {
                 fileName.c_str(), CIV6_DLL_LOADER_LEGACY_PROXY_OLD_FILENAMEW,
                 CIV6_DLL_LOADER_PROXY_FILENAMEW);
         } else {
-            Logger::Log("LegacyProxyMigration: retire %ls failed err=%lu; both proxies stay installed "
+            Logger::Error("LegacyProxyMigration: retire %ls failed err=%lu; both proxies stay installed "
                         "(next start they coexist)",
                 fileName.c_str(), GetLastError());
         }
@@ -92,12 +92,12 @@ void MigrateIfLegacyProxy(HMODULE self) {
 
     if (targetExists) {
         if (!DeleteFileW(backup.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) {
-            Logger::Log("LegacyProxyMigration: clear %ls failed err=%lu; keeping legacy install",
+            Logger::Error("LegacyProxyMigration: clear %ls failed err=%lu; keeping legacy install",
                 backup.c_str(), GetLastError());
             return;
         }
         if (!MoveFileW(target.c_str(), backup.c_str())) {
-            Logger::Log("LegacyProxyMigration: retire existing %ls failed err=%lu; keeping legacy install",
+            Logger::Error("LegacyProxyMigration: retire existing %ls failed err=%lu; keeping legacy install",
                 CIV6_DLL_LOADER_PROXY_FILENAMEW, GetLastError());
             return;
         }
@@ -115,7 +115,7 @@ void MigrateIfLegacyProxy(HMODULE self) {
     }
 
     const DWORD renameError = GetLastError();
-    Logger::Log("LegacyProxyMigration: rename %ls -> %ls failed err=%lu; rolling back",
+    Logger::Error("LegacyProxyMigration: rename %ls -> %ls failed err=%lu; rolling back",
         fileName.c_str(), CIV6_DLL_LOADER_PROXY_FILENAMEW, renameError);
     if (targetExists) {
         if (MoveFileW(backup.c_str(), target.c_str())) {
@@ -124,7 +124,7 @@ void MigrateIfLegacyProxy(HMODULE self) {
         } else {
             // 回滚也失败：winmm.dll 此刻不存在，但 exe 会回退到 System32 的系统 winmm.dll，
             // 游戏照常启动；下一次启动 version.dll 仍是我们的 loader，会再试一次迁移。
-            Logger::Log("LegacyProxyMigration: restore failed err=%lu; %ls is absent and preserved "
+            Logger::Error("LegacyProxyMigration: restore failed err=%lu; %ls is absent and preserved "
                         "at %ls (next start retries the migration)",
                 GetLastError(), CIV6_DLL_LOADER_PROXY_FILENAMEW,
                 CIV6_DLL_LOADER_PROXY_OLD_FILENAMEW);

@@ -42,7 +42,7 @@ static void InitImports(HMODULE dll) {
     };
     for (const auto& c : checks) {
         if (!c.ptr) {
-            Logger::Log("Localization import missing: %s (loc wrappers degraded)", c.name);
+            Logger::Warn("Localization import missing: %s (loc wrappers degraded)", c.name);
         }
     }
 
@@ -60,7 +60,7 @@ void InitScript() {
         // 不打 GetLastError：GetModuleHandle 失败不保证设置 last error。
         // 指针保留原值在这里安全：该模块是 exe 静态导入、进程内不会卸载，
         // "缺失"只可能发生在首次解析之前（此时四个指针都还是 nullptr）。
-        Logger::Log("Localization_FinalRelease.dll not found; loc wrappers degraded");
+        Logger::Warn("Localization_FinalRelease.dll not found; loc wrappers degraded");
         return;
     }
     InitImports(dll);

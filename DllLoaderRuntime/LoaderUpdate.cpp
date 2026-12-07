@@ -34,14 +34,14 @@ bool GetSelfPath(std::wstring& outPath, std::wstring& outExeDir) {
     if (!GetModuleHandleExW(
             GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
             reinterpret_cast<LPCWSTR>(&CheckAndApplyUpdate), &hSelf)) {
-        Logger::Log("LoaderUpdate: GetModuleHandleExW failed err=%lu", GetLastError());
+        Logger::Error("LoaderUpdate: GetModuleHandleExW failed err=%lu", GetLastError());
         return false;
     }
 
     wchar_t buf[MAX_PATH]{};
     const DWORD n = GetModuleFileNameW(hSelf, buf, MAX_PATH);
     if (n == 0 || n >= MAX_PATH) {
-        Logger::Log("LoaderUpdate: GetModuleFileNameW failed err=%lu", GetLastError());
+        Logger::Error("LoaderUpdate: GetModuleFileNameW failed err=%lu", GetLastError());
         return false;
     }
     outPath.assign(buf, n);
@@ -99,7 +99,7 @@ void CheckAndApplyUpdate() {
         const std::wstring stalePath = exeDir + L"\\" + stale;
         if (GetFileAttributesW(stalePath.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
         if (!DeleteFileW(stalePath.c_str())) {
-            Logger::Log("LoaderUpdate: delete %ls failed err=%lu, will retry next run",
+            Logger::Error("LoaderUpdate: delete %ls failed err=%lu, will retry next run",
                 stale, GetLastError());
         } else {
             Logger::Log("LoaderUpdate: removed stale %ls (post-update cleanup)", stale);
@@ -145,7 +145,7 @@ void CheckAndApplyUpdate() {
 
     // e. 完成临时文件复制和静态校验后才改动当前安装；发布失败由共享流程恢复备份。
     if (!RuntimePackage::StageCandidate(best.path, tmpPath, best.version)) {
-        Logger::Log("LoaderUpdate: staging failed; current installation unchanged");
+        Logger::Error("LoaderUpdate: staging failed; current installation unchanged");
         return;
     }
     if (!RuntimePackage::PublishStaged(tmpPath, dllPath, oldPath)) {
@@ -169,7 +169,7 @@ void CheckAndApplyUpdate() {
     MessageBoxW(nullptr, msg, L"Civ6 DLL Loader — Update Ready",
         MB_OK | MB_ICONWARNING | MB_SYSTEMMODAL | MB_TOPMOST | MB_SETFOREGROUND);
     if (!RestartGame::LaunchAndExit()) {
-        Logger::Log("LoaderUpdate: restart failed err=%lu; session continues", GetLastError());
+        Logger::Error("LoaderUpdate: restart failed err=%lu; session continues", GetLastError());
     }
 }
 

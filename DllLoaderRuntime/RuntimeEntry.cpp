@@ -21,18 +21,21 @@
 #include "../common/LoaderProtocol.h"
 #include "LoaderCore.h"
 #include "LoaderHooks.h"
+#include "CrashCallStack.h"
 #include "LoaderUpdate.h"
 #include "LegacyProxyMigration.h"
 #include "../common/Logger.h"
 #include "../common/Profiler.h"
 #include "Runtime.h"
-#include "PdataMatch.h"
+#include "SymbolMatch.h"
 #include "ImageAddress.h"
 #include "UiInject.h"
 #include "ConfigIni.h"
 #include "ScriptBridge.h"
 #include "HavokScript.h"
 #include "Localization.h"
+#include "BootGuard.h"
+#include "MatchSplash.h"
 
 namespace {
 
@@ -108,27 +111,71 @@ bool LoadedFromExeDirectory(HMODULE hModule, const wchar_t** whyOut) {
 
 // 阶段 A：跑完启动序列即返回的一次性工作线程（没有事件循环，之后一切由 detour 驱动）。
 // Global 插件仅在此加载一次；之后主菜单开关 mod 只在下次启动生效。
-DWORD WINAPI WorkerMain(LPVOID) {
+// WorkerMain 的实际步骤。用 __try 包住会触发 C2712（函数里有带析构的局部对象），
+// 所以把步骤整体挪进这个 noinline 函数，再让下面的 WorkerMain 做 SEH 包装。
+__declspec(noinline) static bool WorkerMainBody() {
     // 0) 性能分析开关先注入：Profiler 在 common/，不认识 config.ini，
     //    由这里把 ENABLE_PROFILER 的值告诉它。必须在第一个 Begin 之前。
     //    注意 profTotal 是"注入之后"才取的，否则它本来就是 0、永远不产生日志。
     Profiler::SetEnabled(CfgIni::ReadProfilerEnabled());
     const int64_t profTotal = Profiler::Begin("WorkerMain(total)");
 
-    // 1) 基础初始化：Logger / PdataMatch / MinHook
+    // 0.5) 启动期崩溃检测：读上次结果、必要时弹窗处置、写本次"启动中"标记。
+    //      必须在 LoadPluginsOf 之前 —— 用户点了"禁用全局插件"，插件就不能已经装完。
+    //      也必须早于任何可能崩掉的步骤，否则那一步崩了这次启动不会被记到。
+    BootGuard::Begin();
+
+    // 1) 日志先行：后面的"改名 → 自更新"都要写日志，而 Logger::Init 原本埋在 InitEarly
+    //    里，挪早一步。InitEarly 里还会再 Init 一次（append），只是多一行，无害。
+    Logger::Init(L"Civ6DllLoader_Loader.log");
+    CrashCallStack::InstallExceptionLogger();
+
+    // 1.1) 旧代理名迁移（通道②）：本模块若仍以历史代理名 version.dll 装着，就在这里把自己
+    //      改名成 winmm.dll。不做版本比较、不重启——本会话继续以 version.dll 跑完，
+    //      下次启动加载的就是 winmm.dll。失败只留日志，最坏情形与升级前完全一致。
+    //      必须在 LoaderUpdate 之前：LoaderUpdate 只认 winmm.dll。
+    {
+        PROFILE_SCOPE("LegacyProxyMigration");
+        LegacyProxyMigration::MigrateIfLegacyProxy(g_runtimeModule);
+    }
+
+    // 1.2) 自更新检查：**必须早于符号库加载**。旧顺序在 InitEarly 之后，结果是符号库
+    //      已经解压并跑完跨版本匹配（几秒到几十秒）才提示"有新 runtime"，用户白等一次。
+    //      放到这里：先换 runtime，再决定要不要按当前版本做匹配。
+    {
+        PROFILE_SCOPE("LoaderUpdate::CheckAndApplyUpdate");
+        LoaderUpdate::CheckAndApplyUpdate();
+    }
+
+    // 2) 符号匹配：加载 sidecar + 三个映像各建一张矫正表。
+    //    位置很关键——在自更新之后、在**任何实际功能之前**：
+    //      · 自更新先跑，免得"匹配等了半分钟才告诉你有新 runtime"；
+    //      · 匹配先跑，让后续 hook / UI / 插件一上来就能用矫正表；
+    //      · 期间挂起其他线程，不让游戏主线程一边加载一边被我们改表。
+    //    本次若真的跑了跨版本管线（缓存未命中），说明缓存刚被重写：存完就关进程，
+    //    让用户带着新缓存重启——这样"匹配"只发生一次，且永远发生在没有插件干扰的环境里。
+    {
+        PROFILE_SCOPE("InitSymbolMatch");
+        const bool tablesOk = LoaderCore::InitSymbolMatch();
+        if (!tablesOk) {
+            Logger::Error("WorkerMain: 符号表未完全建好，本次会话的跨版本矫正会缺映像");
+        }
+        if (SymbolMatch::ConsumeComputedCrossVersion()) {
+            Logger::Log("WorkerMain: 跨版本匹配完成，缓存已写入，关闭游戏进程（请重新启动）");
+            Logger::Shutdown();
+            ExitProcess(0);
+        }
+    }
+
+    // 3) 其余基础初始化（HookAPI 表保护 / MinHook）
     {
         PROFILE_SCOPE("InitEarly");
         LoaderCore::InitEarly();
     }
 
-    // 1.1) 旧代理名迁移（通道②）：本模块若仍以历史代理名 version.dll 装着，就在这里把自己
-    //      改名成 winmm.dll。不做版本比较、不重启——本会话继续以 version.dll 跑完，
-    //      下次启动加载的就是 winmm.dll。失败只留日志，最坏情形与升级前完全一致。
-    //      必须在所有"按当前安装形态做事"的步骤之前：例如 LoaderUpdate 只认 winmm.dll。
-    {
-        PROFILE_SCOPE("LegacyProxyMigration");
-        LegacyProxyMigration::MigrateIfLegacyProxy(g_runtimeModule);
-    }
+    // 1.0) BootGuard::Begin 跑在 Logger::Init 之前，那时写不了日志文件，
+    //      结论攒在内存里，这里补写。
+    BootGuard::Report();
 
     // 1.2) 进程级依赖导入：HavokScript（Lua VM）与 Localization。
     // 这两个模块都是 **exe 的静态导入**（PE 导入表实证：Localization_FinalRelease.dll、
@@ -142,7 +189,7 @@ DWORD WINAPI WorkerMain(LPVOID) {
     {
         PROFILE_SCOPE("InitHavokScript");
         if (!hks::InitHavokScript()) {
-            Logger::Log("WorkerMain: HavokScript imports incomplete; Lua APIs degraded");
+            Logger::Warn("WorkerMain: HavokScript imports incomplete; Lua APIs degraded");
         }
     }
     {
@@ -167,7 +214,15 @@ DWORD WINAPI WorkerMain(LPVOID) {
     {
         PROFILE_SCOPE("LoaderHooks::InstallAll");
         if (!LoaderHooks::InstallAll()) {
-            Logger::Log("hook 安装降级");
+            Logger::Warn("hook 安装降级");
+        }
+    }
+
+    // 2.2) 崩溃对话框 Call Stack 增强（失败静默降级）
+    {
+        PROFILE_SCOPE("CrashCallStack::Init");
+        if (!CrashCallStack::Init()) {
+            Logger::Warn("CrashCallStack 降级");
         }
     }
 
@@ -175,14 +230,8 @@ DWORD WINAPI WorkerMain(LPVOID) {
     {
         PROFILE_SCOPE("UiInject::Install");
         if (!UiInject::Install()) {
-            Logger::Log("FrontEnd UI 注入 hook 降级");
+            Logger::Warn("FrontEnd UI 注入 hook 降级");
         }
-    }
-
-    // 3) 自更新检查
-    {
-        PROFILE_SCOPE("LoaderUpdate::CheckAndApplyUpdate");
-        LoaderUpdate::CheckAndApplyUpdate();
     }
 
     // 3.5) Loader 自身的 Lua 接口（DllLoader 表）。必须在 LoadPluginsOf 之前：
@@ -205,6 +254,49 @@ DWORD WINAPI WorkerMain(LPVOID) {
     Profiler::End("WorkerMain(total)", profTotal);
     Profiler::LogSummary("stage A");
 
+    return true;
+}
+
+// ---- 顶层 SEH 兜底 ----
+//
+// 为什么必须有：这是一条独立工作线程的入口，逃出去的异常没人接 ——
+//   * 访问违例等硬件异常（KiUserExceptionDispatcher 找不到处理器）-> 直接带崩进程；
+//   * /EHsc 下未捕获的 C++ 异常 -> std::terminate -> 同样带崩。
+// 而这里的代码跑在【游戏已经起来、但主菜单还没显示】的窗口里，崩了用户连关插件的
+// UI 都进不去。所以整体套一层，把"静默消失"变成"留一条 [ERROR] 后降级继续"。
+//
+// 已知的崩溃点（各步骤自己的 try/catch 只覆盖了其中一部分）：
+//   UiInject::ExtractResources / LoaderUpdate::CheckAndApplyUpdate / LegacyProxyMigration
+//   / CfgIni / LoaderHooks::InstallAll / ScriptBridge 装 Lua 全局 —— 都没有内部兜底。
+// 本进程映像文件的完整路径（供 SymbolMatch 从磁盘建表）。
+static std::wstring SelfImagePath() {
+    wchar_t buf[MAX_PATH * 4] = {};
+    const DWORD n = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
+    return std::wstring(buf, n);
+}
+
+// 从 <game>\Base\Binaries\Win64Steam\CivilizationVI*.exe 回到 <game>\，用来拼另外两个映像的路径。
+static std::wstring GameRootFromExe(const std::wstring& exePath) {
+    std::wstring dir = exePath;
+    for (int i = 0; i < 4; ++i) {   // 退 4 级：Win64Steam -> Binaries -> Base -> <game>
+        const size_t pos = dir.find_last_of(L"\\/");
+        if (pos == std::wstring::npos) return std::wstring();
+        dir.resize(pos);
+    }
+    if (!dir.empty() && dir.back() != L'\\' && dir.back() != L'/') dir += L'\\';
+    return dir;
+}
+
+DWORD WINAPI WorkerMain(LPVOID) {
+    __try {
+        WorkerMainBody();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        // 此时 Logger 可能还没 Init（InitEarly 就崩了），Logger::Error 会因无文件句柄
+        // 而只走 OutputDebugString —— 这正是想要的行为，绝不在这里再碰磁盘。
+        Logger::Error("WorkerMain: 启动序列崩溃 code=0x%08X，已拦截，"
+                      "本次会话降级继续（Loader 部分功能不可用）",
+            GetExceptionCode());
+    }
     return 0;
 }
 
@@ -215,45 +307,87 @@ HMODULE LoaderCore::RuntimeModuleHandle() {
     return g_runtimeModule;
 }
 
+// 符号匹配：加载 sidecar + 为三个映像（当前 exe / 另一个 exe 变体 / GameCore XP2）
+// 各建一张矫正表。必须在自更新之后、任何实际功能（hook、UI、插件）之前跑完。
+// 匹配期间挂起其他线程，结束后由调用方决定是否"存好缓存就退出"。
+bool LoaderCore::InitSymbolMatch() {
+    if (!SymbolMatch::Init(g_runtimeModule)) {
+        Logger::Error("InitSymbolMatch: SymbolMatch::Init 失败（sidecar 缺失，继续）");
+        return false;
+    }
+
+    // 当前 exe（DX11/DX12）若有对应模块，先建档，供插件按旧 exe RVA 矫正。
+    // 缺模块 / 建档失败一律 fail-closed：该映像的 ResolveByRva/ResolveByName 返回 nullptr，
+    // 不回退原 RVA（原 RVA 在更新后本就是错的）——所以这几种情况必须留下醒目日志。
+    const HookImageId exeImage = ImageAddress::IdentifyExecutable();
+    Logger::Log("InitSymbolMatch: exe variant=%s (image=%u)",
+        exeImage == kHookImageExeDx11 ? "DX11" :
+            (exeImage == kHookImageExeDx12 ? "DX12" : "unknown"),
+        static_cast<unsigned>(exeImage));
+    if (exeImage == kHookImageInvalid) {
+        Logger::Log("InitSymbolMatch: [WARN] executable image not identified (DX11/DX12) - "
+                    "exe-domain RVA correction disabled");
+        return false;
+    }
+    if (!SymbolMatch::HasContext(exeImage)) {
+        Logger::Log("InitSymbolMatch: [WARN] sidecar has no module for exe image=%u - old exe RVAs "
+                    "cannot be corrected (ResolveByRva/ResolveByName return nullptr)",
+            static_cast<unsigned>(exeImage));
+        return false;
+    }
+
+    // 三张表都在这里建完：当前 exe 变体、另一个 exe 变体、GameCore(XP2)。
+    //
+    // 一律**读磁盘文件**而不是已加载模块：MinHook 会把被 hook 的函数入口写成 5 字节
+    // jmp，其他 mod 也可能打补丁；拿这种内存算 AOB/头哈希，扫到的不是原版字节。
+    const std::wstring exePath = SelfImagePath();
+    const std::wstring gameRoot = GameRootFromExe(exePath);
+    const std::wstring dx11Path = gameRoot + L"\\Base\\Binaries\\Win64Steam\\CivilizationVI.exe";
+    const std::wstring dx12Path = gameRoot + L"\\Base\\Binaries\\Win64Steam\\CivilizationVI_DX12.exe";
+    const std::wstring gcPath = gameRoot + L"\\DLC\\Expansion2\\Binaries\\Win64\\GameCore_XP2_FinalRelease.dll";
+
+    struct Job { const wchar_t* path; HookImageId id; const char* label; };
+    const Job jobs[] = {
+        { exePath.c_str(),  exeImage, "exe(current)" },
+        { (exeImage == kHookImageExeDx11 ? dx12Path : dx11Path).c_str(),
+          (exeImage == kHookImageExeDx11 ? kHookImageExeDx12 : kHookImageExeDx11),
+          "exe(other-variant)" },
+        { gcPath.c_str(), kHookImageGameCoreXP2, "GameCore(XP2)" },
+    };
+
+    // 挂起/恢复由 SymbolMatch 内部按需处理：它先算 pdata 指纹、比对缓存头，**确认这个
+    // 映像真的要跑跨版本管线**之后才挂起其他线程，跑完立刻恢复。所以热启动（三份缓存
+    // 全命中）完全不挂起，冷启动也只在该映像真正匹配的那段时间挂起。
+    bool allOk = true;
+    for (const Job& j : jobs) {
+        if (!SymbolMatch::HasContext(j.id)) {
+            Logger::Log("InitSymbolMatch: sidecar has no module for %s (image=%u) - skip",
+                j.label, static_cast<unsigned>(j.id));
+            continue;
+        }
+        const bool ok = SymbolMatch::BuildNewTableFromFile(j.id, j.path);
+        if (ok) {
+            // 成功不打日志：BuildNewTableImpl 已经打过
+            // "SymbolMatch: table ready old=.. new=.. matched=.. took=.." 和
+            // "flat map ready ..."，这里再报一遍只会让人以为同一个映像建了两次表。
+        } else {
+            allOk = false;
+            Logger::Error("InitSymbolMatch: [WARN] table build FAILED %s (image=%u) - that "
+                          "image cannot be corrected this session (no raw-RVA fallback)",
+                j.label, static_cast<unsigned>(j.id));
+        }
+    }
+    return allOk;
+}
+
+// 阶段 A 的其余基础初始化。符号表已由 InitSymbolMatch 建好，这里只做剩下的两件事。
 void LoaderCore::InitEarly() {
     Logger::Init(L"Civ6DllLoader_Loader.log");
     Logger::Log("InitEarly: runtimeVersion=0x%08X", kLoaderRuntimeVersion);
     // HookAPI 表必须落在只读页：插件写它要当场 AV，而不是静默改掉 Loader 的行为。
     LoaderCore::VerifyHookApiTableProtection();
-    if (!PdataMatch::Init(g_runtimeModule)) {
-        Logger::Log("InitEarly: PdataMatch::Init 失败（sidecar 缺失，继续）");
-    } else {
-        // 当前 exe（DX11/DX12）若有对应模块，先建档，供插件按旧 exe RVA 矫正。
-        // 缺模块 / 建档失败一律 fail-closed：该映像的 ResolveByRva/ResolveByName 返回 nullptr，
-        // 不回退原 RVA（原 RVA 在更新后本就是错的）——所以这三种情况必须留下醒目日志。
-        const HookImageId exeImage = ImageAddress::IdentifyExecutable();
-        Logger::Log("InitEarly: exe variant=%s (image=%u)",
-            exeImage == kHookImageExeDx11 ? "DX11" :
-                (exeImage == kHookImageExeDx12 ? "DX12" : "unknown"),
-            static_cast<unsigned>(exeImage));
-        if (exeImage == kHookImageInvalid) {
-            Logger::Log("InitEarly: [WARN] executable image not identified (DX11/DX12) - "
-                        "exe-domain RVA correction disabled");
-        } else if (!PdataMatch::HasContext(exeImage)) {
-            Logger::Log("InitEarly: [WARN] sidecar has no module for exe image=%u - old exe RVAs "
-                        "cannot be corrected (ResolveByRva/ResolveByName return nullptr)",
-                static_cast<unsigned>(exeImage));
-        } else {
-            HMODULE exeModule = GetModuleHandleW(nullptr);
-            if (exeModule && PdataMatch::BuildNewTable(exeImage, exeModule)) {
-                Logger::Log("InitEarly: PdataMatch exe table ready image=%u",
-                    static_cast<unsigned>(exeImage));
-            } else {
-                Logger::Log("InitEarly: [WARN] PdataMatch exe table build FAILED image=%u - "
-                            "old exe RVAs cannot be corrected this session; "
-                            "ResolveByRva/ResolveByName on this image will return nullptr "
-                            "(no raw-RVA fallback)",
-                    static_cast<unsigned>(exeImage));
-            }
-        }
-    }
     if (!Runtime::InitMinHook()) {
-        Logger::Log("InitEarly: Runtime::InitMinHook 失败（hook 功能不可用，继续）");
+        Logger::Error("InitEarly: Runtime::InitMinHook 失败（hook 功能不可用，继续）");
     }
 }
 

@@ -17,7 +17,7 @@ namespace Runtime {
 	bool InitMinHook() {
 		std::lock_guard<std::mutex> lock(MinHookMutex());
 		if (MH_Initialize() != MH_OK) {
-			Logger::Log("MinHook failed to init");
+			Logger::Error("MinHook failed to init");
 			return false;
 		}
 		Logger::Log("MinHook initialized");
