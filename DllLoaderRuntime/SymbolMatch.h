@@ -29,6 +29,12 @@ namespace SymbolMatch {
     // 用于进对局时确认"加载的 GameCore 就是启动时建表用的那个文件"。
     bool MatchesDiskBuild(uint32_t imageId, uint32_t sizeOfImage, uint32_t timeDateStamp);
 
+    // 作废某个映像的矫正表：清掉 flatMap / map，并把 tableReady 置 false。
+    // 用途：引擎实际加载的模块与启动时建表用的那份磁盘文件不是同一个构建
+    // （MatchesDiskBuild 返回 false）时，继续用旧表会把 RVA 解析到错误函数。
+    // 作废后 CorrectRva 返回 0，插件走"取址失败→降级"的 fail-closed 路径。
+    void InvalidateContext(uint32_t imageId);
+
     // 取走并清零"本次是否真的跑过跨版本匹配"的标志。
     // true = 至少有一个映像走了完整管线（而不是命中缓存），此时缓存已被重写，
     // 调用方应当关掉进程让用户带缓存重启。

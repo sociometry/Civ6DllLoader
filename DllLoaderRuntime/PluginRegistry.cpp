@@ -440,8 +440,12 @@ bool AttachGameCore(HMODULE gameCore) {
             reinterpret_cast<const uint8_t*>(gameCore) + dos2->e_lfanew);
         if (!SymbolMatch::MatchesDiskBuild(image, nt2->OptionalHeader.SizeOfImage,
                 nt2->FileHeader.TimeDateStamp)) {
+            // 引擎加载的不是启动时建表用的那份文件（磁盘被替换、或引擎加载了另一份同名 DLL）。
+            // 此时必须真正作废矫正表：继续用旧表会把 RVA 解析到别的函数，而且是静默的。
+            // 作废后 CorrectRva 一律返回 0，插件走"取址失败→功能降级"的 fail-closed 路径。
+            SymbolMatch::InvalidateContext(image);
             Logger::Error("GameCore: loaded image differs from the disk build used at startup - "
-                          "correction disabled for image=%u", static_cast<unsigned>(image));
+                          "correction table invalidated for image=%u", static_cast<unsigned>(image));
         }
     }
 

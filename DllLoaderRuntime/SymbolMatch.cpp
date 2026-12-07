@@ -3591,11 +3591,15 @@ static bool BuildNewTableImpl(uint32_t imageId, const uint8_t* imageBase,
         headerIdentity = (normalizedImageSize == g_baseSizeOfImage &&
                           timeDateStamp == g_baseTimeDateStamp);
         if (headerIdentity && fingerprint != g_oldFingerprint) {
-            // 头身份相同但 pdata 指纹不同：sidecar 的身份字段与表内容可能来自不同 DLL。
+            // 头身份相同但 pdata 指纹不同：sidecar 的身份字段与表内容来自不同 DLL，
+            // 或者两个构建恰好头相同而函数表已变（热修后重打包）。
+            // **不能据此判恒等** —— 恒等意味着"查询直接返回输入 RVA"，
+            // 那会把 A 构建的 RVA 当成 B 构建里的函数地址，且连 AOB 兜底都不会触发。
             Logger::Log("SymbolMatch: header identity match but pdata fingerprint differs "
-                        "(new=0x%016llX sidecar=0x%016llX); sidecar may be inconsistent",
+                        "(new=0x%016llX sidecar=0x%016llX); falling back to table comparison",
                 static_cast<unsigned long long>(fingerprint),
                 static_cast<unsigned long long>(g_oldFingerprint));
+            headerIdentity = false;
         }
     }
 
@@ -4249,6 +4253,7 @@ static void RestoreContextFromGlobals(uint32_t imageId) {
         ctx.flatMap.clear();
         if (!ctx.identical && ctx.newBase != 0 && ctx.tableReady) {
             ctx.flatMap.reserve(ctx.map.size() + ctx.leafMap.size());
+            size_t rejected = 0;
             const uint8_t* nb = reinterpret_cast<const uint8_t*>(ctx.newBase);
             for (size_t i = 0; i < ctx.map.size() && i < ctx.oldPdata.size(); ++i) {
                 const uint32_t ni = ctx.map[i];
@@ -4258,13 +4263,18 @@ static void RestoreContextFromGlobals(uint32_t imageId) {
                 if (nrva >= ctx.baseSizeOfImage) continue;
                 if (!VerifyMappedByAob(ctx.aobData, ctx.aobByRva, orva, nb + nrva,
                         ctx.baseSizeOfImage - nrva)) {
-                    continue;   // 字节确认不过：从表里剔除，查询端永远不会拿到它
+                    // 字节确认不过：必须把**原表**里的这条也抹掉。
+                    // 只跳过 flatMap 是不够的 —— CorrectRvaLocked 快表未命中后会回落到
+                    // CorrectRvaInTables(ctx.map)，那里仍会返回这条未经确认的映射。
+                    ctx.map[i] = kUnmatched;
+                    ++rejected;
+                    continue;
                 }
                 ctx.flatMap.emplace(orva, nrva);
             }
             for (const auto& kv : ctx.leafMap) ctx.flatMap.emplace(kv.first, kv.second);
-            Logger::Log("SymbolMatch: flat map ready entries=%zu (pdata %zu + leaf %zu)",
-                ctx.flatMap.size(), ctx.map.size(), ctx.leafMap.size());
+            Logger::Log("SymbolMatch: flat map ready entries=%zu (pdata %zu, rejected %zu + leaf %zu)",
+                ctx.flatMap.size(), ctx.map.size() - rejected, rejected, ctx.leafMap.size());
         }
     }
     g_loaded = false;
@@ -4507,6 +4517,20 @@ bool MatchesDiskBuild(uint32_t imageId, uint32_t sizeOfImage, uint32_t timeDateS
     const auto it = g_diskBuilds.find(imageId);
     if (it == g_diskBuilds.end()) return false;
     return it->second.sizeOfImage == sizeOfImage && it->second.timeDateStamp == timeDateStamp;
+}
+
+void InvalidateContext(uint32_t imageId) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const auto it = g_contexts.find(imageId);
+    if (it == g_contexts.end()) return;
+    ContextState& ctx = it->second;
+    ctx.flatMap.clear();
+    ctx.map.clear();
+    ctx.leafMap.clear();
+    ctx.tableReady = false;
+    ctx.identical = false;
+    Logger::Error("SymbolMatch: image=%u 的矫正表已作废（加载的模块与建表映像不符）",
+        static_cast<unsigned>(imageId));
 }
 
 bool HasContext(uint32_t imageId) {
