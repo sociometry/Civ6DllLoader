@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "GamePaths.h"
 #include "LoaderUsage.h"
 
 #include "Logger.h"
@@ -35,16 +36,6 @@ std::string WideToUtf8(const std::wstring& w) {
     if (WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, out.data(), n, nullptr, nullptr) != n) return {};
     out.pop_back();
     return out;
-}
-
-std::wstring ModsSqlitePath() {
-    wchar_t* local = nullptr;
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local)) || !local) {
-        return {};
-    }
-    fs::path p = fs::path(local) / L"Firaxis Games" / L"Sid Meier's Civilization VI" / L"Mods.sqlite";
-    CoTaskMemFree(local);
-    return p.wstring();
 }
 
 // 该目录下是否有"插件 DLL"：排除 loader/shell 那几个名字，其余 .dll 都算。
@@ -96,7 +87,7 @@ bool GetModulePath(HMODULE module, std::wstring& out) {
 std::vector<UserMod> CollectUserMods(const std::wstring& language) {
     std::vector<UserMod> out;
 
-    const std::wstring dbPath = ModsSqlitePath();
+    const std::wstring dbPath = GamePaths::ModsSqlitePath();
     if (dbPath.empty()) {
         Logger::Error("LoaderUsage: LocalAppData unavailable; mod list is empty");
         return out;

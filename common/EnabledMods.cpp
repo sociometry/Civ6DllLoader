@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "GamePaths.h"
 #include "EnabledMods.h"
 #include "Logger.h"
 #include "../third_party/sqlite/sqlite3.h"
@@ -22,16 +23,6 @@ std::wstring Utf8ToWide(const char* utf8) {
     if (MultiByteToWideChar(CP_UTF8, 0, utf8, -1, out.data(), n) != n) return {};
     out.pop_back();
     return out;
-}
-
-std::wstring GetModsSqlitePath() {
-    wchar_t* local = nullptr;
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local)) || !local) {
-        return {};
-    }
-    fs::path p = fs::path(local) / L"Firaxis Games" / L"Sid Meier's Civilization VI" / L"Mods.sqlite";
-    CoTaskMemFree(local);
-    return p.wstring();
 }
 
 }  // namespace
@@ -68,7 +59,7 @@ bool PathIsUnderRoot(const std::wstring& path, const std::wstring& root) {
 
 Snapshot Load() {
     Snapshot snap;
-    const std::wstring dbPath = GetModsSqlitePath();
+    const std::wstring dbPath = GamePaths::ModsSqlitePath();
     if (dbPath.empty()) {
         snap.error = "LocalAppData path unavailable";
         return snap;

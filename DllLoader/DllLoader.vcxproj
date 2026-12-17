@@ -96,6 +96,7 @@
     <ClInclude Include="..\common\LoaderProtocol.h" />
     <ClInclude Include="..\common\LoaderVersion.h" />
     <ClInclude Include="..\common\RuntimePackage.h" />
+    <ClInclude Include="..\common\GamePaths.h" />
     <ClInclude Include="..\common\ModScan.h" />
     <ClInclude Include="..\common\EnabledMods.h" />
     <ClInclude Include="..\third_party\sqlite\sqlite3.h" />

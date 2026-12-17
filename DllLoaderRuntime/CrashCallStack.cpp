@@ -11,6 +11,7 @@
 // 符号来自 SymbolMatch::LookupFunctionByRva（sidecar 符号表反查，含跨版本矫正）。
 
 #include "pch.h"
+#include "GamePaths.h"
 
 #include "CrashCallStack.h"
 #include "LoaderCore.h"
@@ -75,7 +76,7 @@ void CrashLog(const char* format, ...) {
         std::wstring path;
         if (n > 0 && n < MAX_PATH) {
             path = std::wstring(local) +
-                L"\\Firaxis Games\\Sid Meier's Civilization VI\\Logs\\Civ6DllLoader_Loader.log";
+                L"\\Firaxis Games\\" + GamePaths::UserFolder() + L"\\Logs\\Civ6DllLoader_Loader.log";
         }
         if (!path.empty()) {
             g_crashLog = CreateFileW(path.c_str(), FILE_APPEND_DATA,
