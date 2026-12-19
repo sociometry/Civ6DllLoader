@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "GamePaths.h"
 #include "ModScan.h"
 #include "EnabledMods.h"
 #include "LoaderProtocol.h"
@@ -62,7 +63,7 @@ std::wstring GetDocumentsModsRoot() {
     if (FAILED(SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &docs)) || !docs) {
         return {};
     }
-    fs::path root = fs::path(docs) / L"My Games" / L"Sid Meier's Civilization VI" / L"Mods";
+    fs::path root = fs::path(docs) / L"My Games" / GamePaths::UserFolder() / L"Mods";
     CoTaskMemFree(docs);
     return root.wstring();
 }
@@ -352,6 +353,9 @@ static std::vector<std::wstring> CollectScanRoots() {
     if (!docsMods.empty() && fs::is_directory(docsMods, ec)) {
         AddRootUnique(roots, docsMods);
     }
+
+    // Epic 的首装、自更新、插件扫描都止于本版文档目录。即使为空，也不跨到 Steam 选包。
+    if (GamePaths::IsEpic()) return roots;
 
     // Workshop 内容根：① 从 exe 目录上溯（exe 在游戏安装树里，游戏装在哪个库就直接命中）；
     // ② 注册表拿 Steam 安装路径 + libraryfolders.vdf 里的每个库根（上溯碰不到 steamapps 时靠这条）。

@@ -275,10 +275,10 @@ static std::wstring SelfImagePath() {
     return std::wstring(buf, n);
 }
 
-// 从 <game>\Base\Binaries\Win64Steam\CivilizationVI*.exe 回到 <game>\，用来拼另外两个映像的路径。
+// 从 <game>\Base\Binaries\<Win64Steam|Win64EOS>\CivilizationVI*.exe 回到 <game>\，用来拼 XP2 的路径。
 static std::wstring GameRootFromExe(const std::wstring& exePath) {
     std::wstring dir = exePath;
-    for (int i = 0; i < 4; ++i) {   // 退 4 级：Win64Steam -> Binaries -> Base -> <game>
+    for (int i = 0; i < 4; ++i) {   // 退 4 级：Win64Steam / Win64EOS -> Binaries -> Base -> <game>
         const size_t pos = dir.find_last_of(L"\\/");
         if (pos == std::wstring::npos) return std::wstring();
         dir.resize(pos);
@@ -342,8 +342,10 @@ bool LoaderCore::InitSymbolMatch() {
     // jmp，其他 mod 也可能打补丁；拿这种内存算 AOB/头哈希，扫到的不是原版字节。
     const std::wstring exePath = SelfImagePath();
     const std::wstring gameRoot = GameRootFromExe(exePath);
-    const std::wstring dx11Path = gameRoot + L"\\Base\\Binaries\\Win64Steam\\CivilizationVI.exe";
-    const std::wstring dx12Path = gameRoot + L"\\Base\\Binaries\\Win64Steam\\CivilizationVI_DX12.exe";
+    // 另一个渲染版本与当前 exe 同目录（Steam / EOS）。
+    const std::wstring exeDir = exePath.substr(0, exePath.find_last_of(L"\\/"));
+    const std::wstring dx11Path = exeDir + L"\\CivilizationVI.exe";
+    const std::wstring dx12Path = exeDir + L"\\CivilizationVI_DX12.exe";
     const std::wstring gcPath = gameRoot + L"\\DLC\\Expansion2\\Binaries\\Win64\\GameCore_XP2_FinalRelease.dll";
 
     struct Job { const wchar_t* path; HookImageId id; const char* label; };

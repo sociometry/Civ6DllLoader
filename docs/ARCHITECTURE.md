@@ -216,7 +216,7 @@ EXE 的静态导入表中包含 `winmm.dll`（导入序号 15），Windows 加�
 安装与自更新 Loader 仅依据 RC 105 的版本号进行选举，这与“插件仅从启用的 Mod 中加载”属于两条独立通路。
 
 候选发现规则如下：
-1. **扫描范围**：候选仅收集自两个内容根目录：
+1. **扫描范围**：按宿主 EXE 所在目录选择（`common/GamePaths.h`）。`Win64EOS` 只扫 `Documents\My Games\Sid Meier's Civilization VI (Epic)\Mods`，即使本机也装了 Steam。其余布局沿用原来的两个来源：
    - 用户文档目录：`Documents\My Games\Sid Meier's Civilization VI\Mods`
    - Steam Workshop 内容目录（通过从 EXE 目录上溯，或查询注册表 `SteamPath` 并解析 `libraryfolders.vdf` 自动发现）
 2. **排除游戏安装根**：游戏安装目录本身不是模组容器（其子目录 `Base`、`DLC` 等均不包含 `Binaries\Win64` 分发结构），因此不作为扫描根目录；
@@ -547,17 +547,16 @@ ruleset 日志但插件一条没加载"时，要先确认不是被这个标志�
 
 ### 3.1 目录与类别判定
 
-扫描（`common/ModScan.cpp`）：内容根 = `Documents\My Games\...\Mods` / Workshop，
+扫描（`common/ModScan.cpp`）：与首装、自更新共用同一组扫描根。
 每个根下找 `<mod>\Binaries\Win64\Plugins\<Global|GameCore>\*.dll`（插件目录固定是 `Binaries\Win64`；
-`Win64Steam` 只影响 exe 目录的形状，插件扫描不认它）。管线按这个顺序：
+不要按发行版改成 `Win64Steam` 或 `Win64EOS`）。管线按这个顺序：
 
 1. **启用集过滤**（`common/EnabledMods.*`，读 `Mods.sqlite`）：**路径必须落在某个启用 Mod 的根下**，
    且只认 SQL 返回的那个精确 mod root（`AllowsPath` 不沿路径向上找 `.modinfo` 再放宽：
    外层 mod 目录即使包着某个启用 root，也不因此获得授权）。只比 GUID 不够：同一 GUID 可能有多份安装副本。
    **没有任何"锚本地豁免"**：授权判据只有 `AllowsPath` 一条。`Mods.sqlite` 读不到时**一个都不加载**
-   （失败即关闭）。`CollectScanRoots()` 不接受锚模块参数：内容根的发现全部与调用方无关
-   （`SHGetKnownFolderPath` 拿 Documents、注册表 + `libraryfolders.vdf` 拿 Steam/Workshop、
-   exe 目录上溯拿 Workshop）。
+   （失败即关闭）。`CollectScanRoots()` 不接受锚模块参数：内容根的发现全部与调用方无关。Epic 的启用集、使用者列表和日志都落在
+   `%LOCALAPPDATA%\Firaxis Games\Sid Meier's Civilization VI (Epic)`，缺库时不回退到 Steam。
 2. **文件版本门禁（强制）**：每个候选读 PE 的 `VERSIONINFO` 文件版本；**读不到就整份不加载**，
    日志留 `Rejected plugin (no VERSIONINFO file version resource)`。注意 `0.0.0.0` 与"没有资源"
    在这里等价，都算没有版本。

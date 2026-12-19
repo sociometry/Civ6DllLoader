@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "GamePaths.h"
 #include "Logger.h"
 #include <windows.h>
 #include <shlobj.h>
@@ -70,7 +71,7 @@ static std::wstring ResolveLogPath(const wchar_t* logFileName) {
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &localAppData)) &&
         localAppData) {
         dir = std::wstring(localAppData) +
-            L"\\Firaxis Games\\Sid Meier's Civilization VI\\Logs";
+            L"\\Firaxis Games\\" + GamePaths::UserFolder() + L"\\Logs";
         CoTaskMemFree(localAppData);
     }
     if (dir.empty()) {

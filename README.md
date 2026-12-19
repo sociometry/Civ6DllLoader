@@ -24,7 +24,7 @@
 3. **接管槽位** —— 工作线程解析符号库与 MinHook、装 `LoadDLL` / `UnloadDLL` 两个 detour（`LoadUI` 由 UI 注入模块单独安装），
    然后加载 Global 插件。此后引擎请求加载 `GameCore_XP2_FinalRelease.dll` 时，
    detour 直接把路径改回**官方原版** DLL —— 所以薄壳在已安装状态下**永远不被加载**，原版对局照常运行。
-4. **加载插件** —— GameCore 映射完成后进入阶段 B：扫描「我的文档 Mods」与 Steam Workshop 内容根，
+4. **加载插件** —— GameCore 映射完成后进入阶段 B：扫描当前版本的「我的文档 Mods」（Steam 版还扫创意工坊），
    只认**已启用 Mod** 下的 `Binaries/Win64/Plugins/{Global,GameCore}/*.dll`，读 DLL 的 `VERSIONINFO` 版本，
    同名插件只留版本最高的一份，然后按类别加载并调用其 `OnLoad`。
 5. **交付接口** —— `OnLoad(const HookContext*)` 拿到的是**按名字取函数**的入口表（`ctx->Query("InstallHook")`），
@@ -88,7 +88,7 @@ DllLoader.sln        只含薄壳 + runtime 两个工程
 - `x64\Release\GameCore_XP2_Shell_FinalRelease.dll`
 - `x64\Release\Civ6DllLoader.runtime.dll`
 
-两个都复制进 Workshop mod 的 `Binaries\Win64\`。首次启动时薄壳会选举版本最高的 runtime，
+两个都复制进 mod 的 `Binaries\Win64\`。首次启动时薄壳会选举版本最高的 runtime，
 复制成 `<游戏 exe 目录>\winmm.dll` 并提示重启；重启之后就是那个代理 DLL 把 loader 拉进进程。
 loader 在位时薄壳根本不会被加载 —— `LoadDLL` 的 detour 会把 Expansion2 槽位直接指回官方
 GameCore DLL，原版对局也一样（见 `docs/ARCHITECTURE.md` §1.1）。
@@ -97,7 +97,11 @@ runtime 候选带静态版本元数据（RCDATA 105）。安装与更新只读�
 入口点或导出。改动之后薄壳与 runtime 都要重新构建：没有该资源的旧 runtime 会被跳过。
 版本号仍然定义在 `common/LoaderVersion.h`。
 
-候选来自扫描根（我的文档 Mods 与 Steam Workshop 内容根）；游戏安装根不是模组容器，不参与扫描。
+候选只从当前版本的模组目录收集，游戏安装根不参与扫描。
+Steam 版扫描文档里的 `My Games\Sid Meier's Civilization VI\Mods` 和 Steam 创意工坊。
+Epic 版（`Win64EOS`）只扫描文档里的 `My Games\Sid Meier's Civilization VI (Epic)\Mods`，
+启用库和日志也用 `%LOCALAPPDATA%\Firaxis Games\Sid Meier's Civilization VI (Epic)`。
+模组放在 Mods 直属子目录，包内仍用 `Binaries\Win64`。
 安装器 / 自更新**不**按 Mod 启用状态过滤（插件加载仍然会）。这份元数据只标识包格式，
 不是发布者签名，且 `ProbeVersion` 只校验 PE + RC 105 —— 所以**只从你信任的来源分发 runtime DLL**。
 

@@ -15,7 +15,7 @@ In one sentence: it disguises itself as `winmm.dll` to get into the process, tak
 1. **Injection** — the game EXE has `winmm.dll` in its static import table (ordinal 15), and the Windows loader resolves it from the EXE directory first. We deploy `Civ6DllLoader.runtime.dll` as `<exe dir>\winmm.dll`, so it loads in the early stage of process initialization; it forwards all 181 system `winmm.dll` exports one by one, so timers, multimedia, audio and everything else behave exactly as before. Earlier builds used `version.dll`, which some machines skip in favour of the system copy; since 1.1.0 the target is `winmm.dll`, and legacy installs migrate themselves.
 2. **Self-check, then start** — `DllMain` first verifies that "its own directory == the process exe directory" and that "the host exe name looks like `CivilizationVI*.exe`"; otherwise it goes dormant silently (no thread, no file I/O, no hooks). Once it passes, it spawns a **one-shot** worker thread to finish initialization — avoiding the loader lock, and the main loader thread never blocks waiting on it.
 3. **Take over the slot** — the worker thread resolves the symbol DB, initializes MinHook, installs detours on `LoadDLL` / `UnloadDLL` (`LoadUI` is installed separately by the UI-injection module), and then loads Global plugins. From that point on, when the engine asks to load `GameCore_XP2_FinalRelease.dll`, the detour rewrites the path back to the **stock** DLL — so the shell is **never loaded** in the installed state, and vanilla sessions run untouched.
-4. **Load plugins** — once GameCore is mapped, phase B begins: scan the Documents `Mods` root and the Steam Workshop content roots, accept only `Binaries/Win64/Plugins/{Global,GameCore}/*.dll` under **enabled mods**, read each DLL's `VERSIONINFO`, keep only the highest version per basename, then load by category and call its `OnLoad`.
+4. **Load plugins** — once GameCore is mapped, phase B begins: scan the current edition’s Documents `Mods` root (plus Workshop on Steam), accept only `Binaries/Win64/Plugins/{Global,GameCore}/*.dll` under **enabled mods**, read each DLL's `VERSIONINFO`, keep only the highest version per basename, then load by category and call its `OnLoad`.
 5. **Deliver the interface** — `OnLoad(const HookContext*)` receives an entry table that is looked up **by name** (`ctx->Query("InstallHook")`), not a struct with a frozen layout; the plugin-side `HookAPI.h` fills it into a module-private table and code keeps calling `api->Xxx(...)`. Category is reconciled both ways between the auto-emitted `Civ6PluginKind` export and the install path; a mismatch rejects the plugin.
 6. **Resolve addresses** — plugins locate in-game addresses by symbol name / RVA / vtable slot (**no AOB for functions**). Symbol names and old RVAs come from the embedded sidecar symbol DB; across game updates `SymbolMatch` corrects them onto the current image using the PE exception unwind tables (`.pdata`), with byte-level confirmation. AOB is only used for data slots (`ResolveDataByAob`).
 7. **Teardown** — when the engine calls `UnloadDLL`, the detour first runs a full reverse-order teardown (restore entry bytes → notify plugins → call the original function to unload GameCore and its Lua environments → release plugin modules), then lets the original call through.
@@ -60,7 +60,7 @@ Outputs (typical):
 - `x64\Release\GameCore_XP2_Shell_FinalRelease.dll`
 - `x64\Release\Civ6DllLoader.runtime.dll`
 
-Copy both into a Workshop mod under `Binaries\Win64\`. On the first launch the shell elects the
+Copy both into a mod under `Binaries\Win64\`. On the first launch the shell elects the
 highest-version runtime, copies it to `<game exe dir>\winmm.dll` and asks to restart; after that
 restart the proxy DLL is what pulls the loader in. Once the loader is in place the shell is never
 loaded at all — the `LoadDLL` detour redirects the Expansion2 slot straight to the stock GameCore
@@ -71,8 +71,10 @@ updates read this resource without executing candidate DLL entry points or expor
 Rebuild both shell and runtime after this change: older runtimes without the
 resource are skipped. Version numbers remain defined in `common/LoaderVersion.h`.
 
-Candidates come from the scan roots (Documents Mods and the Steam Workshop content
-roots); the game install root is not a mod container and is not scanned. The installer/updater does **not** filter by mod-enabled state
+Steam scans Documents `My Games\Sid Meier's Civilization VI\Mods` and Steam Workshop.
+Epic (`Win64EOS`) scans only Documents `My Games\Sid Meier's Civilization VI (Epic)\Mods`
+and uses `%LOCALAPPDATA%\Firaxis Games\Sid Meier's Civilization VI (Epic)` for the mod database and logs.
+Keep each mod directly under Mods with its usual `Binaries\Win64` layout. Neither edition scans the game root. The installer/updater does **not** filter by mod-enabled state
 (plugin loading still does). The metadata identifies the package format; it is not a
 publisher signature, and `ProbeVersion` only checks PE + RC 105 — so only distribute
 runtime DLLs from sources you trust.
