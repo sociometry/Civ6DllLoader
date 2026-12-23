@@ -316,7 +316,12 @@ HMODULE LoaderCore::RuntimeModuleHandle() {
 // 匹配期间挂起其他线程，结束后由调用方决定是否"存好缓存就退出"。
 bool LoaderCore::InitSymbolMatch() {
     const HookImageId exeImage = ImageAddress::IdentifyExecutable();
-    if (!SymbolMatch::Init(g_runtimeModule, static_cast<uint32_t>(exeImage))) {
+    const std::wstring exePath = SelfImagePath();
+    const std::wstring gameRoot = GameRootFromExe(exePath);
+    const std::wstring gcPath = gameRoot + L"\\DLC\\Expansion2\\Binaries\\Win64\\GameCore_XP2_FinalRelease.dll";
+
+    if (!SymbolMatch::Init(g_runtimeModule, static_cast<uint32_t>(exeImage),
+            exePath.c_str(), gcPath.c_str())) {
         Logger::Error("InitSymbolMatch: SymbolMatch::Init 失败（sidecar 缺失，继续）");
         return false;
     }
@@ -342,10 +347,6 @@ bool LoaderCore::InitSymbolMatch() {
 
     // 只为当前进程实际会用到的两张映像建表：当前 exe 变体 + GameCore(XP2)。
     // 跳过另一套未运行的 DX 变体（例如 DX11 进程不再读取/映射 266 MB 的 CivilizationVI_DX12.exe）。
-    const std::wstring exePath = SelfImagePath();
-    const std::wstring gameRoot = GameRootFromExe(exePath);
-    const std::wstring gcPath = gameRoot + L"\\DLC\\Expansion2\\Binaries\\Win64\\GameCore_XP2_FinalRelease.dll";
-
     struct Job { const wchar_t* path; HookImageId id; const char* label; };
     const Job jobs[] = {
         { exePath.c_str(), exeImage, "exe(current)" },

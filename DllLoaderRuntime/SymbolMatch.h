@@ -11,7 +11,8 @@ namespace SymbolMatch {
     // 返回 false = sidecar 缺失/损坏。注意调用方的处置不同：RuntimeEntry::InitEarly 只记日志继续
     // （缺 sidecar 时该映像不做 RVA 矫正，fail-closed 返回 0，不回退原 RVA）；
     // AttachGameCore 只在"有上下文但建表失败"时拒绝注入。
-    bool Init(HMODULE runtimeModule, uint32_t activeExeImageId = 0);
+    bool Init(HMODULE runtimeModule, uint32_t activeExeImageId = 0,
+        const wchar_t* activeExePath = nullptr, const wchar_t* gameCorePath = nullptr);
 
     // 是否存在该映像的 sidecar 上下文（决定是否需要为它建档；没有就跳过）。
     bool HasContext(uint32_t imageId);

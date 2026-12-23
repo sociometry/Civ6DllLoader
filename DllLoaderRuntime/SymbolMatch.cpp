@@ -561,11 +561,40 @@ bool DecompressSidecar(const std::vector<uint8_t>& packed, std::vector<uint8_t>&
     return true;
 }
 
+// 只读磁盘 PE 文件前 16 KiB 头信息，计算 (rawSizeOfImage, NormalizedSizeOfImage, TimeDateStamp)。
+// 用于恒等构建快路径：避免把 266.5 MB 的 CivilizationVI_DX12.exe 整文件读入内存只为比对两个 32 位整数。
+static bool ReadPeIdentityFromFile(const wchar_t* path, uint32_t& outRawSize,
+    uint32_t& outNormSize, uint32_t& outTimeDateStamp) {
+    if (!path || !*path) return false;
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    uint8_t hdr[16384];
+    DWORD read = 0;
+    const BOOL okRead = ReadFile(f, hdr, sizeof(hdr), &read, nullptr);
+    CloseHandle(f);
+    if (!okRead || read < sizeof(IMAGE_DOS_HEADER)) return false;
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(hdr);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0) return false;
+    const size_t ntOff = static_cast<size_t>(dos->e_lfanew);
+    if (ntOff + sizeof(IMAGE_NT_HEADERS) > read) return false;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(hdr + ntOff);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+    const size_t secOff = ntOff + offsetof(IMAGE_NT_HEADERS, OptionalHeader) + nt->FileHeader.SizeOfOptionalHeader;
+    const size_t secEnd = secOff + static_cast<size_t>(nt->FileHeader.NumberOfSections) * sizeof(IMAGE_SECTION_HEADER);
+    if (secEnd > read) return false;
+    outRawSize = nt->OptionalHeader.SizeOfImage;
+    outNormSize = NormalizedSizeOfImage(nt);
+    outTimeDateStamp = nt->FileHeader.TimeDateStamp;
+    return outRawSize != 0 && outTimeDateStamp != 0;
+}
+
 // 解析容器内一个模块的数据段（data = 容器字节；各段偏移为文件绝对偏移，身份已由调用方校验）
-bool ParseModuleData(const uint8_t* data, size_t size, const ModuleDesc& m, const char* sourceTag) {
+bool ParseModuleData(const uint8_t* data, size_t size, const ModuleDesc& m, const char* sourceTag,
+    bool identicalFastPath = false) {
     if (!data) return false;
     const uint32_t aobOffset = m.aobOffset;
-    uint32_t aobSize = m.aobSize;
+    uint32_t aobSize = identicalFastPath ? 0u : m.aobSize;
     if (m.pdataCount > kMaxPdataCount || m.symbolCount > kMaxSymbolCount ||
         m.heapSize > kMaxHeapBytes || m.vtableSlotCount > kMaxVtableSlots) {
         Logger::Log("SymbolMatch: %s unreasonable counts (pdata=%u symbols=%u heap=%u slots=%u)",
@@ -579,7 +608,7 @@ bool ParseModuleData(const uint8_t* data, size_t size, const ModuleDesc& m, cons
     const uint64_t heapEnd = static_cast<uint64_t>(m.heapOffset) + m.heapSize;
     const uint64_t slotEnd = static_cast<uint64_t>(m.vtableOffset) +
         static_cast<uint64_t>(m.vtableSlotCount) * sizeof(VtableSlot);
-    const uint64_t aobEnd = static_cast<uint64_t>(aobOffset) + aobSize;
+    const uint64_t aobEnd = static_cast<uint64_t>(aobOffset) + m.aobSize;
     if (pdataEnd > size || symbolEnd > size || heapEnd > size || slotEnd > size || aobEnd > size) {
         Logger::Log("SymbolMatch: %s module extents out of range (pdata=%llu symbols=%llu heap=%llu "
                     "slots=%llu aob=%llu size=%zu)", sourceTag, pdataEnd, symbolEnd, heapEnd,
@@ -587,26 +616,29 @@ bool ParseModuleData(const uint8_t* data, size_t size, const ModuleDesc& m, cons
         return false;
     }
 
-    // pdata 签名表
+    // pdata 签名表（恒等构建快路径下跳过，不分配 3-5 万条 PdataSig）
     std::vector<PdataSig> oldPdata;
-    oldPdata.reserve(m.pdataCount);
-    for (uint32_t i = 0; i < m.pdataCount; ++i) {
-        // sidecar 的 pdata 表固定 16 字节/条（begin_rva + size + unwind_hash），无 prologSize
-        const uint8_t* p = data + m.pdataOffset + static_cast<uint64_t>(i) * 16;
-        PdataSig e{};
-        std::memcpy(&e.begin_rva, p, 4);
-        std::memcpy(&e.size, p + 4, 4);
-        std::memcpy(&e.unwind_hash, p + 8, 8);
-        e.prologSize = 0;
-        oldPdata.push_back(e);
-    }
-    if (oldPdata.empty()) {
+    if (!identicalFastPath) {
+        oldPdata.reserve(m.pdataCount);
+        for (uint32_t i = 0; i < m.pdataCount; ++i) {
+            const uint8_t* p = data + m.pdataOffset + static_cast<uint64_t>(i) * 16;
+            PdataSig e{};
+            std::memcpy(&e.begin_rva, p, 4);
+            std::memcpy(&e.size, p + 4, 4);
+            std::memcpy(&e.unwind_hash, p + 8, 8);
+            e.prologSize = 0;
+            oldPdata.push_back(e);
+        }
+        if (oldPdata.empty()) {
+            Logger::Log("SymbolMatch: %s empty pdata table", sourceTag);
+            return false;
+        }
+        std::stable_sort(oldPdata.begin(), oldPdata.end(),
+            [](const PdataSig& a, const PdataSig& b) { return a.begin_rva < b.begin_rva; });
+    } else if (m.pdataCount == 0) {
         Logger::Log("SymbolMatch: %s empty pdata table", sourceTag);
         return false;
     }
-    // 对齐与二分都依赖 begin_rva 升序（sidecar 生成端保证，这里兜底）
-    std::stable_sort(oldPdata.begin(), oldPdata.end(),
-        [](const PdataSig& a, const PdataSig& b) { return a.begin_rva < b.begin_rva; });
 
     // 符号表 + vtable 槽位 + 零拷贝扁平名字 arena（直接整块拷贝 heap，无 10 万+ std::string 分配）
     const uint8_t* heap = data + m.heapOffset;
@@ -698,7 +730,7 @@ bool ParseModuleData(const uint8_t* data, size_t size, const ModuleDesc& m, cons
             }
             slotCursor += slotCount;
             ++vtableSymbols;
-        } else if (sym.kind == 0 && sym.normHeadHash != 0 && sym.old_rva != 0) {
+        } else if (!identicalFastPath && sym.kind == 0 && sym.normHeadHash != 0 && sym.old_rva != 0) {
             headHashByRva.emplace(sym.old_rva, sym.normHeadHash);
         }
 
@@ -847,8 +879,9 @@ bool ParseModuleData(const uint8_t* data, size_t size, const ModuleDesc& m, cons
 }
 
 
-bool ParseModuleToContext(const uint8_t* data, size_t size, const ModuleDesc& m, const char* sourceTag) {
-    if (!ParseModuleData(data, size, m, sourceTag)) return false;
+bool ParseModuleToContext(const uint8_t* data, size_t size, const ModuleDesc& m, const char* sourceTag,
+    bool identicalFastPath = false) {
+    if (!ParseModuleData(data, size, m, sourceTag, identicalFastPath)) return false;
     ContextState ctx;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
@@ -875,7 +908,8 @@ bool ParseModuleToContext(const uint8_t* data, size_t size, const ModuleDesc& m,
     return true;
 }
 
-bool ParseContainer(const uint8_t* data, size_t size, const char* sourceTag, uint32_t activeExeImageId = 0) {
+bool ParseContainer(const uint8_t* data, size_t size, const char* sourceTag,
+    uint32_t activeExeImageId = 0, const wchar_t* activeExePath = nullptr, const wchar_t* gameCorePath = nullptr) {
     if (size < sizeof(ContainerHeader)) {
         Logger::Log("SymbolMatch: %s container too small (%zu bytes)", sourceTag, size);
         return false;
@@ -907,7 +941,6 @@ bool ParseContainer(const uint8_t* data, size_t size, const char* sourceTag, uin
     for (uint32_t i = 0; i < h.moduleCount; ++i) {
         ModuleDesc m{};
         std::memcpy(&m, data + h.moduleTableOffset + static_cast<uint64_t>(i) * sizeof(ModuleDesc), sizeof(m));
-        // 容器只允许装 exe(DX11/DX12) 与 GameCoreXP2，且必须具备 PE 身份（否则无法做身份判定）。
         if (m.imageId != kHookImageExeDx11 && m.imageId != kHookImageExeDx12 &&
             m.imageId != kHookImageGameCoreXP2) {
             Logger::Log("SymbolMatch: %s module %u has unsupported imageId=%u", sourceTag, i, m.imageId);
@@ -922,7 +955,18 @@ bool ParseContainer(const uint8_t* data, size_t size, const char* sourceTag, uin
             Logger::Log("SymbolMatch: %s skipping unused exe variant module (image=%u)", sourceTag, m.imageId);
             continue;
         }
-        if (!ParseModuleToContext(data, size, m, sourceTag)) {
+        bool identicalHint = false;
+        const wchar_t* probePath = (m.imageId == activeExeImageId) ? activeExePath
+                                 : (m.imageId == kHookImageGameCoreXP2) ? gameCorePath
+                                 : nullptr;
+        if (probePath && *probePath) {
+            uint32_t rawSz = 0, normSz = 0, ts = 0;
+            if (ReadPeIdentityFromFile(probePath, rawSz, normSz, ts) &&
+                normSz == m.baseSizeOfImage && ts == m.baseTimeDateStamp) {
+                identicalHint = true;
+            }
+        }
+        if (!ParseModuleToContext(data, size, m, sourceTag, identicalHint)) {
             Logger::Error("SymbolMatch: %s module %u (image=%u) parse failed", sourceTag, i, m.imageId);
             return false;
         }
@@ -3492,7 +3536,8 @@ void ClearTempGlobals() {
 
 // Init 的实现体。调用方（公开入口 Init）必须已持 g_buildMutex —— 这里不再重复取，
 // 因为 g_buildMutex 是普通 std::mutex（不可重入）。
-static bool InitImpl(HMODULE runtimeModule, uint32_t activeExeImageId) {
+static bool InitImpl(HMODULE runtimeModule, uint32_t activeExeImageId,
+    const wchar_t* activeExePath, const wchar_t* gameCorePath) {
     // 候选来源与优先级：
     //  1) 旁路文件 Civ6DllLoader.symdb.bin（开发用覆盖：测新符号库无需重编）。
     //  2) RCDATA 102：部署产物。
@@ -3526,7 +3571,7 @@ static bool InitImpl(HMODULE runtimeModule, uint32_t activeExeImageId) {
             bytes = &resourceBlob;
         }
         ResetAllParsedState();   // 候选之间不留半解析的上下文
-        if (ParseContainer(bytes->data(), bytes->size(), candidate.tag, activeExeImageId)) {
+        if (ParseContainer(bytes->data(), bytes->size(), candidate.tag, activeExeImageId, activeExePath, gameCorePath)) {
             Logger::Log("SymbolMatch: sidecar source=%s (%zu bytes)", candidate.tag, bytes->size());
             ClearTempGlobals();
             return true;
@@ -3540,11 +3585,12 @@ static bool InitImpl(HMODULE runtimeModule, uint32_t activeExeImageId) {
 // 公开入口：解析/分配异常必须在这里被吃掉。BuildNewTable 有同款保护（见其 try/catch），
 // Init 之前没有 —— 畸形 sidecar 触发的大分配（std::bad_alloc / length_error）会一路从
 // RuntimeEntry::WorkerMain 逃出工作线程入口 -> std::terminate -> 带崩游戏进程。
-bool Init(HMODULE runtimeModule, uint32_t activeExeImageId) {
+bool Init(HMODULE runtimeModule, uint32_t activeExeImageId,
+    const wchar_t* activeExePath, const wchar_t* gameCorePath) {
     // 解析阶段会写进程级 globals（ParseModuleData），与 BuildNewTable 的暂存区互斥。
     std::lock_guard<std::mutex> buildLock(g_buildMutex);
     try {
-        return InitImpl(runtimeModule, activeExeImageId);
+        return InitImpl(runtimeModule, activeExeImageId, activeExePath, gameCorePath);
     } catch (...) {
         Logger::Log("SymbolMatch: Init exception; sidecar unusable this session");
         ResetAllParsedState();   // 不留半解析的上下文
@@ -4514,8 +4560,30 @@ static std::unordered_map<uint32_t, DiskBuildId> g_diskBuilds;
 
 bool BuildNewTableFromFile(uint32_t imageId, const wchar_t* path) {
     if (path == nullptr) return false;
-    // 磁盘映像视图仅在 BuildNewTableFromBase 期间使用（AOB 确认在建表末尾完成），
-    // 不再常驻全局 map：DX11+DX12+GameCore 三份展开的 SizeOfImage 合计达 ~337 MB。
+    // 恒等构建快路径：仅读前 16 KiB PE 头比对 (NormalizedSizeOfImage, TimeDateStamp)。
+    // 命中时直接确认恒等映射，避免把 266.5 MB 的 DX12 / 57.5 MB 的 DX11 整文件读入内存。
+    {
+        uint32_t rawSz = 0, normSz = 0, ts = 0;
+        if (ReadPeIdentityFromFile(path, rawSz, normSz, ts)) {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            g_diskBuilds[imageId].sizeOfImage = rawSz;
+            g_diskBuilds[imageId].timeDateStamp = ts;
+            auto it = g_contexts.find(imageId);
+            if (it != g_contexts.end() && it->second.loaded &&
+                it->second.baseSizeOfImage != 0 && it->second.baseTimeDateStamp != 0 &&
+                normSz == it->second.baseSizeOfImage && ts == it->second.baseTimeDateStamp) {
+                ContextState& ctx = it->second;
+                ctx.identical = true;
+                ctx.tableReady = true;
+                ctx.buildAttempted = true;
+                ctx.newBase = 0;
+                Logger::Log("SymbolMatch: identical PE header fast-path for image=%u (size=0x%08X ts=0x%08X; 0 MB mapped)",
+                    static_cast<unsigned>(imageId), normSz, ts);
+                return true;
+            }
+        }
+    }
+    // 跨版本构建回退路径：映射完整磁盘映像走 pdata/AOB 对齐管线。
     std::vector<uint8_t> view;
     if (!MapImageFromFile(path, view)) {
         Logger::Log("SymbolMatch: cannot map image file for image=%u (skip)",
