@@ -315,7 +315,8 @@ HMODULE LoaderCore::RuntimeModuleHandle() {
 // 各建一张矫正表。必须在自更新之后、任何实际功能（hook、UI、插件）之前跑完。
 // 匹配期间挂起其他线程，结束后由调用方决定是否"存好缓存就退出"。
 bool LoaderCore::InitSymbolMatch() {
-    if (!SymbolMatch::Init(g_runtimeModule)) {
+    const HookImageId exeImage = ImageAddress::IdentifyExecutable();
+    if (!SymbolMatch::Init(g_runtimeModule, static_cast<uint32_t>(exeImage))) {
         Logger::Error("InitSymbolMatch: SymbolMatch::Init 失败（sidecar 缺失，继续）");
         return false;
     }
@@ -323,7 +324,6 @@ bool LoaderCore::InitSymbolMatch() {
     // 当前 exe（DX11/DX12）若有对应模块，先建档，供插件按旧 exe RVA 矫正。
     // 缺模块 / 建档失败一律 fail-closed：该映像的 ResolveByRva/ResolveByName 返回 nullptr，
     // 不回退原 RVA（原 RVA 在更新后本就是错的）——所以这几种情况必须留下醒目日志。
-    const HookImageId exeImage = ImageAddress::IdentifyExecutable();
     Logger::Log("InitSymbolMatch: exe variant=%s (image=%u)",
         exeImage == kHookImageExeDx11 ? "DX11" :
             (exeImage == kHookImageExeDx12 ? "DX12" : "unknown"),
@@ -340,27 +340,20 @@ bool LoaderCore::InitSymbolMatch() {
         return false;
     }
 
-    // 三张表都在这里建完：当前 exe 变体、另一个 exe 变体、GameCore(XP2)。
-    //
-    // 一律**读磁盘文件**而不是已加载模块：MinHook 会把被 hook 的函数入口写成 5 字节
-    // jmp，其他 mod 也可能打补丁；拿这种内存算 AOB/头哈希，扫到的不是原版字节。
+    // 只为当前进程实际会用到的两张映像建表：当前 exe 变体 + GameCore(XP2)。
+    // 跳过另一套未运行的 DX 变体（例如 DX11 进程不再读取/映射 266 MB 的 CivilizationVI_DX12.exe）。
     const std::wstring exePath = SelfImagePath();
     const std::wstring gameRoot = GameRootFromExe(exePath);
-    const std::wstring dx11Path = gameRoot + L"\\Base\\Binaries\\Win64Steam\\CivilizationVI.exe";
-    const std::wstring dx12Path = gameRoot + L"\\Base\\Binaries\\Win64Steam\\CivilizationVI_DX12.exe";
     const std::wstring gcPath = gameRoot + L"\\DLC\\Expansion2\\Binaries\\Win64\\GameCore_XP2_FinalRelease.dll";
 
     struct Job { const wchar_t* path; HookImageId id; const char* label; };
     const Job jobs[] = {
-        { exePath.c_str(),  exeImage, "exe(current)" },
-        { (exeImage == kHookImageExeDx11 ? dx12Path : dx11Path).c_str(),
-          (exeImage == kHookImageExeDx11 ? kHookImageExeDx12 : kHookImageExeDx11),
-          "exe(other-variant)" },
-        { gcPath.c_str(), kHookImageGameCoreXP2, "GameCore(XP2)" },
+        { exePath.c_str(), exeImage, "exe(current)" },
+        { gcPath.c_str(),  kHookImageGameCoreXP2, "GameCore(XP2)" },
     };
 
     // 挂起/恢复由 SymbolMatch 内部按需处理：它先算 pdata 指纹、比对缓存头，**确认这个
-    // 映像真的要跑跨版本管线**之后才挂起其他线程，跑完立刻恢复。所以热启动（三份缓存
+    // 映像真的要跑跨版本管线**之后才挂起其他线程，跑完立刻恢复。所以热启动（两份缓存
     // 全命中）完全不挂起，冷启动也只在该映像真正匹配的那段时间挂起。
     bool allOk = true;
     for (const Job& j : jobs) {
@@ -381,6 +374,7 @@ bool LoaderCore::InitSymbolMatch() {
                 j.label, static_cast<unsigned>(j.id));
         }
     }
+    SymbolMatch::CompactAfterInit(static_cast<uint32_t>(exeImage));
     return allOk;
 }
 

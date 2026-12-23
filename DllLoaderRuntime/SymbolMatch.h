@@ -11,7 +11,7 @@ namespace SymbolMatch {
     // 返回 false = sidecar 缺失/损坏。注意调用方的处置不同：RuntimeEntry::InitEarly 只记日志继续
     // （缺 sidecar 时该映像不做 RVA 矫正，fail-closed 返回 0，不回退原 RVA）；
     // AttachGameCore 只在"有上下文但建表失败"时拒绝注入。
-    bool Init(HMODULE runtimeModule);
+    bool Init(HMODULE runtimeModule, uint32_t activeExeImageId = 0);
 
     // 是否存在该映像的 sidecar 上下文（决定是否需要为它建档；没有就跳过）。
     bool HasContext(uint32_t imageId);
@@ -24,6 +24,11 @@ namespace SymbolMatch {
     // 启动时用它对 exe / 另一个 exe 变体 / GameCore 各建一张表并写缓存。
     // path 是 PE 文件路径；映像视图会常驻到进程结束（ctx.newBase 指向它）。
     bool BuildNewTableFromFile(uint32_t imageId, const wchar_t* path);
+
+    // 建表完成后释放仅用于匹配阶段的临时数据（磁盘映像视图、AOB/vice/headHash 表，以及
+    // 与当前进程无关的另一套 DX 变体上下文），在保持 CorrectRva/CorrectByName/Lookup/Strings
+    // 语义完全不变的前提下大幅降低常驻内存。
+    void CompactAfterInit(uint32_t activeExeImageId);
 
     // 建表时用的那份磁盘映像的 (SizeOfImage, TimeDateStamp) 是否与给的一致。
     // 用于进对局时确认"加载的 GameCore 就是启动时建表用的那个文件"。

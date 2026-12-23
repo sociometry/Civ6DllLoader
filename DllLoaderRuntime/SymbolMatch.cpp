@@ -286,8 +286,40 @@ std::vector<Symbol> g_symbols;                    // 符号表
 std::vector<std::string> g_strings;               // 字符串池（symbols[i].strRefs 指向它）
 std::vector<uint32_t> g_viceData;                  // vice 扁平表：每 2 个 = callIndex, calleeFuncIndex
 std::vector<uint32_t> g_aobOrder;                 // AOB 段顺序 -> old_rva
-std::unordered_map<std::string, size_t> g_byDemangled;
-std::unordered_map<std::string, size_t> g_byMangled;
+// 零拷贝符号名索引：只存 64 位 FNV-1a 哈希 + symbols[] 下标，查询时二分哈希再 strcmp symbols[idx]，
+// 相比 std::unordered_map<std::string, size_t> 避免重复拷贝 10 万+ 条字符串和堆节点（省 ~50-70 MB RAM）。
+struct NameIndexEntry {
+    uint64_t hash;
+    uint32_t symIdx;
+};
+using NameIndex = std::vector<NameIndexEntry>;
+
+inline uint64_t HashNameFnv1a(const char* s) {
+    uint64_t h = 14695981039346656037ull;
+    while (*s) {
+        h ^= static_cast<unsigned char>(*s++);
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+inline size_t FindInNameIndex(const NameIndex& idx, const std::vector<Symbol>& symbols,
+    bool mangled, const char* name) {
+    if (idx.empty() || !name || !*name) return SIZE_MAX;
+    const uint64_t h = HashNameFnv1a(name);
+    auto it = std::lower_bound(idx.begin(), idx.end(), h,
+        [](const NameIndexEntry& e, uint64_t val) { return e.hash < val; });
+    while (it != idx.end() && it->hash == h) {
+        const Symbol& sym = symbols[it->symIdx];
+        const std::string& s = mangled ? sym.mangled : sym.demangled;
+        if (s == name) return it->symIdx;
+        ++it;
+    }
+    return SIZE_MAX;
+}
+
+NameIndex g_byDemangled;
+NameIndex g_byMangled;
 std::unordered_map<uint32_t, uint64_t> g_headHashByRva;  // old_rva -> normHeadHash（Function 且有值）
 struct AobInfo {                // 函数体 AOB 条目信息
     uint32_t bodySize = 0;
@@ -366,8 +398,8 @@ struct ContextState {
     std::vector<std::string> strings;   // 字符串池（容器 strings 段）
     std::vector<uint32_t> viceData;     // vice 扁平表（容器 AOB 条目尾部）
     std::vector<uint32_t> aobOrder;     // AOB 段第 k 条 -> old_rva（vice 的 calleeFuncIndex 解引用依据）
-    std::unordered_map<std::string, size_t> byDemangled;
-    std::unordered_map<std::string, size_t> byMangled;
+    NameIndex byDemangled;
+    NameIndex byMangled;
     std::unordered_map<uint32_t, uint64_t> headHashByRva;
     std::vector<uint8_t> aobData;
     std::unordered_map<uint32_t, AobInfo> aobByRva;
@@ -569,8 +601,10 @@ bool ParseModuleData(const uint8_t* data, size_t size, const ModuleDesc& m, cons
     const uint8_t* heap = data + m.heapOffset;
     std::vector<Symbol> symbols;
     symbols.reserve(m.symbolCount);
-    std::unordered_map<std::string, size_t> byDemangled;
-    std::unordered_map<std::string, size_t> byMangled;
+    NameIndex byDemangled;
+    NameIndex byMangled;
+    byDemangled.reserve(m.symbolCount);
+    byMangled.reserve(m.symbolCount);
     std::unordered_map<uint32_t, uint64_t> headHashByRva;
     // ---- 字符串池 + 每符号 strRefs（可选段；无该段时两者皆空）----
     // strtab : <I nStrings> + NUL 结尾串序列，起点 m.stringTableOffset
@@ -743,9 +777,19 @@ bool ParseModuleData(const uint8_t* data, size_t size, const ModuleDesc& m, cons
 
         const size_t idx = symbols.size();
         symbols.push_back(std::move(sym));
-        if (!symbols[idx].demangled.empty()) byDemangled.emplace(symbols[idx].demangled, idx);
-        if (!symbols[idx].mangled.empty()) byMangled.emplace(symbols[idx].mangled, idx);
+        if (!symbols[idx].demangled.empty())
+            byDemangled.push_back(NameIndexEntry{ HashNameFnv1a(symbols[idx].demangled.c_str()), static_cast<uint32_t>(idx) });
+        if (!symbols[idx].mangled.empty())
+            byMangled.push_back(NameIndexEntry{ HashNameFnv1a(symbols[idx].mangled.c_str()), static_cast<uint32_t>(idx) });
     }
+    auto sortNameIndex = [](NameIndex& ni) {
+        std::sort(ni.begin(), ni.end(), [](const NameIndexEntry& a, const NameIndexEntry& b) {
+            return a.hash != b.hash ? (a.hash < b.hash) : (a.symIdx < b.symIdx);
+        });
+        ni.shrink_to_fit();
+    };
+    sortNameIndex(byDemangled);
+    sortNameIndex(byMangled);
 
     // AOB 块收尾校验：全部 Function 记录解析完必须正好停在块尾（生成端 append_block 只在
     // 块与块之间补 8B 对齐，块内没有尾部填充）。不一致 = 符号表/AOB 不同步 -> 整块丢弃，
@@ -804,7 +848,7 @@ bool ParseModuleToContext(const uint8_t* data, size_t size, const ModuleDesc& m,
     return true;
 }
 
-bool ParseContainer(const uint8_t* data, size_t size, const char* sourceTag) {
+bool ParseContainer(const uint8_t* data, size_t size, const char* sourceTag, uint32_t activeExeImageId = 0) {
     if (size < sizeof(ContainerHeader)) {
         Logger::Log("SymbolMatch: %s container too small (%zu bytes)", sourceTag, size);
         return false;
@@ -829,6 +873,10 @@ bool ParseContainer(const uint8_t* data, size_t size, const char* sourceTag) {
         Logger::Log("SymbolMatch: %s bad module table", sourceTag);
         return false;
     }
+    const uint32_t skipExeId = (activeExeImageId == kHookImageExeDx11) ? kHookImageExeDx12
+                             : (activeExeImageId == kHookImageExeDx12) ? kHookImageExeDx11
+                             : 0u;
+    uint32_t parsedCount = 0;
     for (uint32_t i = 0; i < h.moduleCount; ++i) {
         ModuleDesc m{};
         std::memcpy(&m, data + h.moduleTableOffset + static_cast<uint64_t>(i) * sizeof(ModuleDesc), sizeof(m));
@@ -843,13 +891,18 @@ bool ParseContainer(const uint8_t* data, size_t size, const char* sourceTag) {
                 sourceTag, i, m.imageId);
             return false;
         }
+        if (skipExeId != 0u && m.imageId == skipExeId) {
+            Logger::Log("SymbolMatch: %s skipping unused exe variant module (image=%u)", sourceTag, m.imageId);
+            continue;
+        }
         if (!ParseModuleToContext(data, size, m, sourceTag)) {
             Logger::Error("SymbolMatch: %s module %u (image=%u) parse failed", sourceTag, i, m.imageId);
             return false;
         }
+        ++parsedCount;
     }
-    Logger::Log("SymbolMatch: %s container modules=%u", sourceTag, h.moduleCount);
-    return true;
+    Logger::Log("SymbolMatch: %s container modules=%u parsed=%u", sourceTag, h.moduleCount, parsedCount);
+    return parsedCount > 0;
 }
 
 // 单个来源的原始字节 -> 未压缩 sidecar 字节（"C6SD" 直通，否则按压缩信封解压）。
@@ -3403,7 +3456,7 @@ void ClearTempGlobals() {
 
 // Init 的实现体。调用方（公开入口 Init）必须已持 g_buildMutex —— 这里不再重复取，
 // 因为 g_buildMutex 是普通 std::mutex（不可重入）。
-static bool InitImpl(HMODULE runtimeModule) {
+static bool InitImpl(HMODULE runtimeModule, uint32_t activeExeImageId) {
     // 候选来源与优先级：
     //  1) 旁路文件 Civ6DllLoader.symdb.bin（开发用覆盖：测新符号库无需重编）。
     //  2) RCDATA 102：部署产物。
@@ -3437,7 +3490,7 @@ static bool InitImpl(HMODULE runtimeModule) {
             bytes = &resourceBlob;
         }
         ResetAllParsedState();   // 候选之间不留半解析的上下文
-        if (ParseContainer(bytes->data(), bytes->size(), candidate.tag)) {
+        if (ParseContainer(bytes->data(), bytes->size(), candidate.tag, activeExeImageId)) {
             Logger::Log("SymbolMatch: sidecar source=%s (%zu bytes)", candidate.tag, bytes->size());
             ClearTempGlobals();
             return true;
@@ -3451,11 +3504,11 @@ static bool InitImpl(HMODULE runtimeModule) {
 // 公开入口：解析/分配异常必须在这里被吃掉。BuildNewTable 有同款保护（见其 try/catch），
 // Init 之前没有 —— 畸形 sidecar 触发的大分配（std::bad_alloc / length_error）会一路从
 // RuntimeEntry::WorkerMain 逃出工作线程入口 -> std::terminate -> 带崩游戏进程。
-bool Init(HMODULE runtimeModule) {
+bool Init(HMODULE runtimeModule, uint32_t activeExeImageId) {
     // 解析阶段会写进程级 globals（ParseModuleData），与 BuildNewTable 的暂存区互斥。
     std::lock_guard<std::mutex> buildLock(g_buildMutex);
     try {
-        return InitImpl(runtimeModule);
+        return InitImpl(runtimeModule, activeExeImageId);
     } catch (...) {
         Logger::Log("SymbolMatch: Init exception; sidecar unusable this session");
         ResetAllParsedState();   // 不留半解析的上下文
@@ -4417,15 +4470,14 @@ static bool MapImageFromFile(const wchar_t* path, std::vector<uint8_t>& outView)
     return ok;
 }
 
-// 磁盘视图要活到 ctx 使用期结束（ctx.newBase 指向它），所以按 imageId 常驻。
-// 一个映像几 MB，三条加起来也就十几 MB。
-static std::unordered_map<uint32_t, std::vector<uint8_t>> g_diskImageViews;
 // 建表时那份磁盘映像的 PE 身份，供 MatchesDiskBuild 校验
 struct DiskBuildId { uint32_t sizeOfImage = 0; uint32_t timeDateStamp = 0; };
 static std::unordered_map<uint32_t, DiskBuildId> g_diskBuilds;
 
 bool BuildNewTableFromFile(uint32_t imageId, const wchar_t* path) {
     if (path == nullptr) return false;
+    // 磁盘映像视图仅在 BuildNewTableFromBase 期间使用（AOB 确认在建表末尾完成），
+    // 不再常驻全局 map：DX11+DX12+GameCore 三份展开的 SizeOfImage 合计达 ~337 MB。
     std::vector<uint8_t> view;
     if (!MapImageFromFile(path, view)) {
         Logger::Log("SymbolMatch: cannot map image file for image=%u (skip)",
@@ -4443,72 +4495,74 @@ bool BuildNewTableFromFile(uint32_t imageId, const wchar_t* path) {
             g_diskBuilds[imageId].timeDateStamp = nt->FileHeader.TimeDateStamp;
         }
     }
-    g_diskImageViews[imageId] = std::move(view);
-    const uint8_t* base = g_diskImageViews[imageId].data();
+    const uint8_t* base = view.data();
 
-    // 诊断：磁盘视图 vs 已加载映像到底差多少字节。
-    //
-    // 建表从"用已加载模块"改成"读磁盘文件"之后，匹配率相对基线（46,382 / 叶子 11,173）
-    // 掉了（45,974 / 9,866）。要判断这是不是输入变了造成的，就得先量一下：如果 .text
-    // 逐字节相同，差异一定来自算法侧；如果差得多（重定位、hook、DRM 补丁），那结论就
-    // 反过来——基线是在内存映像上测的，两边本来就不是同一份字节。
-    // 只在"这个映像当前真的被加载着"时可比（exe 变体、GameCore 进对局后）。
+    Logger::Log("SymbolMatch: building from disk image=%u bytes=%zu (transient view)",
+        static_cast<unsigned>(imageId), view.size());
+    const bool ok = BuildNewTableFromBase(imageId, base, /*fromDisk=*/true);
     {
-        // 只跟"同一个映像"比：DX11 进程里拿不到 DX12 的内存，跳过即可。
-        // 同变体判定靠下面的时间戳相等检查：拿错变体（DX12 的磁盘视图 vs DX11 的内存）
-        // 时间戳必然不同，直接跳过。
-        HMODULE loaded = nullptr;
-        if (imageId == kHookImageExeDx11 || imageId == kHookImageExeDx12) {
-            loaded = GetModuleHandleW(nullptr);
-        } else if (imageId == kHookImageGameCoreXP2) {
-            loaded = GetModuleHandleW(L"GameCore_XP2_FinalRelease.dll");
-        }
-        if (loaded != nullptr) {
-            const auto* mem = reinterpret_cast<const uint8_t*>(loaded);
-            const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(mem);
-            if (dos->e_magic == IMAGE_DOS_SIGNATURE) {
-                const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(mem + dos->e_lfanew);
-                if (nt->Signature == IMAGE_NT_SIGNATURE &&
-                    nt->FileHeader.TimeDateStamp ==
-                        [&] {
-                            const auto* d2 = reinterpret_cast<const IMAGE_DOS_HEADER*>(
-                                g_diskImageViews[imageId].data());
-                            const auto* n2 = reinterpret_cast<const IMAGE_NT_HEADERS*>(
-                                g_diskImageViews[imageId].data() + d2->e_lfanew);
-                            return n2->FileHeader.TimeDateStamp;
-                        }()) {
-                    const size_t n = std::min<size_t>(g_diskImageViews[imageId].size(),
-                        nt->OptionalHeader.SizeOfImage);
-                    // 按节统计：.text 有差异 = AOB 输入变了；只在 .rdata 有差异 = 重定位。
-                    const auto* sec = IMAGE_FIRST_SECTION(nt);
-                    for (int si = 0; si < nt->FileHeader.NumberOfSections; ++si, ++sec) {
-                        const uint32_t va = sec->VirtualAddress;
-                        const uint32_t sz = sec->Misc.VirtualSize;
-                        if (va >= n) continue;
-                        const size_t end = std::min<size_t>(static_cast<size_t>(va) + sz, n);
-                        size_t diff = 0;
-                        for (size_t i = va; i < end; ++i) {
-                            if (g_diskImageViews[imageId][i] != mem[i]) ++diff;
-                        }
-                        if (diff == 0) continue;
-                        char name[9]{};
-                        std::memcpy(name, sec->Name, 8);
-                        Logger::Log("SymbolMatch: disk-vs-memory image=%u section=%-8s "
-                                    "size=%-9u differing=%-8zu (%.3f%%)",
-                            static_cast<unsigned>(imageId), name, static_cast<unsigned>(sz),
-                            diff, end > va ? 100.0 * static_cast<double>(diff) /
-                                static_cast<double>(end - va) : 0.0);
-                    }
-                    Logger::Log("SymbolMatch: disk-vs-memory image=%u (headers + gaps not listed)",
-                        static_cast<unsigned>(imageId));
-                }
-            }
+        std::lock_guard<std::mutex> lock(g_mutex);
+        auto it = g_contexts.find(imageId);
+        if (it != g_contexts.end()) {
+            it->second.newBase = 0;  // 视图即将释放，避免悬垂指针
         }
     }
+    return ok;
+}
 
-    Logger::Log("SymbolMatch: building from disk image=%u bytes=%zu",
-        static_cast<unsigned>(imageId), g_diskImageViews[imageId].size());
-    return BuildNewTableFromBase(imageId, base, /*fromDisk=*/true);
+void CompactAfterInit(uint32_t activeExeImageId) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    // 1) 移除当前进程用不到的另一套 DX 变体上下文（节省 ~40-80 MB 符号/哈希表内存）
+    const uint32_t unusedExe = (activeExeImageId == kHookImageExeDx11) ? kHookImageExeDx12
+                             : (activeExeImageId == kHookImageExeDx12) ? kHookImageExeDx11
+                             : 0u;
+    size_t droppedContexts = 0;
+    if (unusedExe != 0u) {
+        droppedContexts = g_contexts.erase(unusedExe);
+    }
+
+    // 2) 释放已建表上下文中仅用于跨版本匹配阶段的缓冲，保留查询与崩溃栈所需字段
+    size_t freedAobBytes = 0;
+    size_t compactedContexts = 0;
+    for (auto& kv : g_contexts) {
+        ContextState& ctx = kv.second;
+        if (!ctx.tableReady) continue;
+        freedAobBytes += ctx.aobData.capacity()
+                       + ctx.viceData.capacity() * sizeof(uint32_t)
+                       + ctx.aobOrder.capacity() * sizeof(uint32_t);
+        std::vector<uint8_t>().swap(ctx.aobData);
+        std::unordered_map<uint32_t, AobInfo>().swap(ctx.aobByRva);
+        std::vector<uint32_t>().swap(ctx.viceData);
+        std::vector<uint32_t>().swap(ctx.aobOrder);
+        std::unordered_map<uint32_t, uint64_t>().swap(ctx.headHashByRva);
+        ctx.newBase = 0;
+        if (ctx.identical) {
+            // 恒等构建下 CorrectRvaLocked 直接返回 oldRva，不再查 pdata/map/flatMap
+            freedAobBytes += (ctx.oldPdata.capacity() + ctx.newPdata.capacity()) * sizeof(PdataSig)
+                           + ctx.map.capacity() * sizeof(uint32_t);
+            std::vector<PdataSig>().swap(ctx.oldPdata);
+            std::vector<PdataSig>().swap(ctx.newPdata);
+            std::vector<uint32_t>().swap(ctx.map);
+            std::unordered_map<uint32_t, uint32_t>().swap(ctx.leafMap);
+            std::unordered_map<uint32_t, uint32_t>().swap(ctx.flatMap);
+        }
+        ++compactedContexts;
+    }
+
+    // 同时清掉全局暂存容器容量
+    std::vector<PdataSig>().swap(g_oldPdata);
+    std::vector<PdataSig>().swap(g_newPdata);
+    std::vector<uint32_t>().swap(g_map);
+    std::vector<uint8_t>().swap(g_aobData);
+    std::unordered_map<uint32_t, AobInfo>().swap(g_aobByRva);
+    std::vector<uint32_t>().swap(g_viceData);
+    std::vector<uint32_t>().swap(g_aobOrder);
+    std::unordered_map<uint32_t, uint64_t>().swap(g_headHashByRva);
+    std::unordered_map<uint32_t, uint32_t>().swap(g_leafMap);
+    std::unordered_map<uint32_t, uint8_t>().swap(g_leafConf);
+
+    Logger::Log("SymbolMatch: compacted memory (droppedUnusedExe=%zu compacted=%zu freedBuffers=%.1f MB)",
+        droppedContexts, compactedContexts, static_cast<double>(freedAobBytes) / (1024.0 * 1024.0));
 }
 
 // 对外：已加载模块（旧入口，保留给现有调用点）
@@ -4562,13 +4616,9 @@ uintptr_t CorrectByName(uint32_t imageId, const char* name) {
     const auto it = g_contexts.find(imageId);
     if (it == g_contexts.end()) return 0;
     const ContextState& ctx = it->second;
-    size_t symIdx = SIZE_MAX;
-    const auto itD = ctx.byDemangled.find(name);
-    if (itD != ctx.byDemangled.end()) {
-        symIdx = itD->second;
-    } else {
-        const auto itM = ctx.byMangled.find(name);
-        if (itM != ctx.byMangled.end()) symIdx = itM->second;
+    size_t symIdx = FindInNameIndex(ctx.byDemangled, ctx.symbols, false, name);
+    if (symIdx == SIZE_MAX) {
+        symIdx = FindInNameIndex(ctx.byMangled, ctx.symbols, true, name);
     }
     if (symIdx == SIZE_MAX || symIdx >= ctx.symbols.size()) return 0;
     const uint32_t oldRva = ctx.symbols[symIdx].old_rva;
@@ -4634,13 +4684,9 @@ bool CorrectVTableByName(uint32_t imageId, const char* name, uint32_t& outRva, u
     const auto it = g_contexts.find(imageId);
     if (it == g_contexts.end()) return false;
     const ContextState& ctx = it->second;
-    size_t symIdx = SIZE_MAX;
-    const auto itD = ctx.byDemangled.find(name);
-    if (itD != ctx.byDemangled.end()) {
-        symIdx = itD->second;
-    } else {
-        const auto itM = ctx.byMangled.find(name);
-        if (itM != ctx.byMangled.end()) symIdx = itM->second;
+    size_t symIdx = FindInNameIndex(ctx.byDemangled, ctx.symbols, false, name);
+    if (symIdx == SIZE_MAX) {
+        symIdx = FindInNameIndex(ctx.byMangled, ctx.symbols, true, name);
     }
     if (symIdx == SIZE_MAX || symIdx >= ctx.symbols.size()) return false;
     const Symbol& sym = ctx.symbols[symIdx];
