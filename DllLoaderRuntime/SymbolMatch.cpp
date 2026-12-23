@@ -254,16 +254,21 @@ static_assert(sizeof(CacheLeaf) == 9, "CacheLeaf must be 9 bytes");
 static_assert(sizeof(CacheHeader) == 40, "CacheHeader must be 40 bytes");
 static_assert(sizeof(RUNTIME_FUNCTION) == 12, "RUNTIME_FUNCTION must be 12 bytes on x64");
 
-// 符号表运行时形态
+// 符号表运行时形态（紧凑扁平：名字/字符串引用均存于上下文连续 arena，避免 20 万+ 次小堆分配）
 struct Symbol {
-    std::string demangled;   // 空 = 无
-    std::string mangled;
+    uint32_t demangledOff = 0;       // nameArena 偏移（0 = 空串）
+    uint32_t mangledOff = 0;         // nameArena 偏移（0 = 空串）
     uint32_t old_rva = 0;
-    uint8_t kind = 0;        // 0=Function，1=vtable
+    uint32_t strRefOff = 0;          // strRefData 起始下标
+    uint32_t strRefCount = 0;        // 该函数引用的字符串条数
+    uint8_t kind = 0;                // 0=Function，1=vtable
     uint64_t normHeadHash = 0;
-    std::vector<VtableSlot> slots;   // kind==1 时的槽位（解析期填充）
-    std::vector<uint32_t> strRefs;   // 该函数引用的字符串索引（按引用顺序）
+    std::vector<VtableSlot> slots;   // kind==1 时的槽位（仅约 2% 符号使用）
 };
+
+inline const char* ArenaCStr(const std::vector<char>& arena, uint32_t off) {
+    return (off != 0 && off < arena.size()) ? (arena.data() + off) : "";
+}
 
 // ---- 状态（CorrectRva/CorrectByName 在游戏线程被调，Init/BuildNewTable 在加载线程，
 //      用互斥锁保护共享表）----
@@ -283,11 +288,14 @@ uint64_t ComputeTableFingerprint(const std::vector<PdataSig>& table);
 
 std::vector<PdataSig> g_oldPdata;                 // old 签名表（按 begin_rva 升序）
 std::vector<Symbol> g_symbols;                    // 符号表
-std::vector<std::string> g_strings;               // 字符串池（symbols[i].strRefs 指向它）
+std::vector<char> g_nameArena;                    // 符号名字连续 arena（index 0 为 '\0'）
+std::vector<char> g_stringArena;                  // 字符串池连续 arena
+std::vector<uint32_t> g_stringOffsets;            // 每条字符串在 stringArena 的起始偏移
+std::vector<uint32_t> g_strRefData;               // 所有符号 strRefs 扁平表
 std::vector<uint32_t> g_viceData;                  // vice 扁平表：每 2 个 = callIndex, calleeFuncIndex
 std::vector<uint32_t> g_aobOrder;                 // AOB 段顺序 -> old_rva
-// 零拷贝符号名索引：只存 64 位 FNV-1a 哈希 + symbols[] 下标，查询时二分哈希再 strcmp symbols[idx]，
-// 相比 std::unordered_map<std::string, size_t> 避免重复拷贝 10 万+ 条字符串和堆节点（省 ~50-70 MB RAM）。
+// 零拷贝符号名索引：只存 64 位 FNV-1a 哈希 + symbols[] 下标，查询时二分哈希再 strcmp nameArena，
+// 相比 std::unordered_map<std::string, size_t> 避免重复拷贝 10 万+ 条字符串和堆节点。
 struct NameIndexEntry {
     uint64_t hash;
     uint32_t symIdx;
@@ -304,15 +312,15 @@ inline uint64_t HashNameFnv1a(const char* s) {
 }
 
 inline size_t FindInNameIndex(const NameIndex& idx, const std::vector<Symbol>& symbols,
-    bool mangled, const char* name) {
+    const std::vector<char>& nameArena, bool mangled, const char* name) {
     if (idx.empty() || !name || !*name) return SIZE_MAX;
     const uint64_t h = HashNameFnv1a(name);
     auto it = std::lower_bound(idx.begin(), idx.end(), h,
         [](const NameIndexEntry& e, uint64_t val) { return e.hash < val; });
     while (it != idx.end() && it->hash == h) {
         const Symbol& sym = symbols[it->symIdx];
-        const std::string& s = mangled ? sym.mangled : sym.demangled;
-        if (s == name) return it->symIdx;
+        const uint32_t off = mangled ? sym.mangledOff : sym.demangledOff;
+        if (std::strcmp(ArenaCStr(nameArena, off), name) == 0) return it->symIdx;
         ++it;
     }
     return SIZE_MAX;
@@ -395,7 +403,10 @@ struct ContextState {
     uint32_t baseTimeDateStamp = 0;
     std::vector<PdataSig> oldPdata;
     std::vector<Symbol> symbols;
-    std::vector<std::string> strings;   // 字符串池（容器 strings 段）
+    std::vector<char> nameArena;        // 符号名连续 arena
+    std::vector<char> stringArena;      // 字符串池连续 arena
+    std::vector<uint32_t> stringOffsets;// 字符串池偏移表
+    std::vector<uint32_t> strRefData;   // 所有符号 strRefs 扁平表
     std::vector<uint32_t> viceData;     // vice 扁平表（容器 AOB 条目尾部）
     std::vector<uint32_t> aobOrder;     // AOB 段第 k 条 -> old_rva（vice 的 calleeFuncIndex 解引用依据）
     NameIndex byDemangled;
@@ -597,8 +608,13 @@ bool ParseModuleData(const uint8_t* data, size_t size, const ModuleDesc& m, cons
     std::stable_sort(oldPdata.begin(), oldPdata.end(),
         [](const PdataSig& a, const PdataSig& b) { return a.begin_rva < b.begin_rva; });
 
-    // 符号表 + vtable 槽位 + 字符串堆
+    // 符号表 + vtable 槽位 + 零拷贝扁平名字 arena（直接整块拷贝 heap，无 10 万+ std::string 分配）
     const uint8_t* heap = data + m.heapOffset;
+    std::vector<char> nameArena;
+    nameArena.resize(static_cast<size_t>(m.heapSize) + 2, '\0');
+    if (m.heapSize > 0) {
+        std::memcpy(nameArena.data() + 1, heap, m.heapSize);
+    }
     std::vector<Symbol> symbols;
     symbols.reserve(m.symbolCount);
     NameIndex byDemangled;
@@ -606,28 +622,29 @@ bool ParseModuleData(const uint8_t* data, size_t size, const ModuleDesc& m, cons
     byDemangled.reserve(m.symbolCount);
     byMangled.reserve(m.symbolCount);
     std::unordered_map<uint32_t, uint64_t> headHashByRva;
-    // ---- 字符串池 + 每符号 strRefs（可选段；无该段时两者皆空）----
-    // strtab : <I nStrings> + NUL 结尾串序列，起点 m.stringTableOffset
-    //          长度到 m.strRefOffset 为止（中间只有 8B 对齐填充）
-    // strrefs: 按 symbols 顺序，每条 <I nRefs> + nRefs x <I strIndex>
-    std::vector<std::string> strings;
+    // ---- 字符串池 + 每符号 strRefs（扁平 arena，零 std::string 堆分配）----
+    std::vector<char> stringArena;
+    std::vector<uint32_t> stringOffsets;
+    std::vector<uint32_t> strRefData;
     size_t strRefCursor = 0;
     const bool haveStrings = (m.stringTableOffset != 0 && m.stringCount != 0 &&
-        m.strRefOffset > m.stringTableOffset && m.strRefOffset <= size &&
+        m.strRefOffset > m.stringTableOffset + 4 && m.strRefOffset <= size &&
         m.stringCount <= kMaxStrings);
     if (haveStrings) {
-        const uint8_t* sp = data + m.stringTableOffset + 4;
-        const uint8_t* slim = data + m.strRefOffset;
-        strings.reserve(m.stringCount);
+        const size_t rawLen = static_cast<size_t>(m.strRefOffset - (m.stringTableOffset + 4));
+        stringArena.resize(rawLen + 1, '\0');
+        std::memcpy(stringArena.data(), data + m.stringTableOffset + 4, rawLen);
+        stringOffsets.reserve(m.stringCount);
+        size_t pos = 0;
         for (uint32_t i = 0; i < m.stringCount; ++i) {
-            const size_t maxLen = static_cast<size_t>(slim - sp);
-            const size_t len = strnlen(reinterpret_cast<const char*>(sp), maxLen);
-            if (len >= maxLen) { strings.clear(); break; }
-            strings.emplace_back(reinterpret_cast<const char*>(sp), len);
-            sp += len + 1;
+            const size_t maxLen = rawLen - pos;
+            const size_t len = strnlen(stringArena.data() + pos, maxLen);
+            if (len >= maxLen) { stringOffsets.clear(); stringArena.clear(); break; }
+            stringOffsets.push_back(static_cast<uint32_t>(pos));
+            pos += len + 1;
         }
-        if (!strings.empty() && strings.size() == m.stringCount) strRefCursor = m.strRefOffset;
-        else strings.clear();
+        if (stringOffsets.size() == m.stringCount) strRefCursor = m.strRefOffset;
+        else { stringOffsets.clear(); stringArena.clear(); }
     }
 
     std::vector<uint8_t> aobData;
@@ -646,16 +663,16 @@ bool ParseModuleData(const uint8_t* data, size_t size, const ModuleDesc& m, cons
         sym.kind = se.kind;
         sym.normHeadHash = se.normHeadHash;
 
-        const auto readName = [&](uint32_t off) -> std::string {
-            if (off == 0 || off >= m.heapSize) return {};
-            const char* p = reinterpret_cast<const char*>(heap + off);
+        const auto readNameOff = [&](uint32_t off) -> uint32_t {
+            if (off == 0 || off >= m.heapSize) return 0;
+            const char* p = nameArena.data() + 1 + off;
             const size_t maxLen = m.heapSize - off;
             const size_t len = strnlen(p, maxLen);
-            if (len >= maxLen) return {};  // 堆内无 NUL，视为损坏
-            return std::string(p, len);
+            if (len == 0 || len >= maxLen) return 0;  // 空或无 NUL，视为无效
+            return off + 1;
         };
-        sym.demangled = readName(se.demangledNameOffset);
-        sym.mangled = readName(se.mangledNameOffset);
+        sym.demangledOff = readNameOff(se.demangledNameOffset);
+        sym.mangledOff = readNameOff(se.mangledNameOffset);
 
         const uint32_t slotCount = se.vtableSlotCount;
 
@@ -761,14 +778,17 @@ bool ParseModuleData(const uint8_t* data, size_t size, const ModuleDesc& m, cons
                 // 之后所有符号的字符串记录被整段丢弃（离线实测：第 3203 个符号起全丢，
                 // 5.8 万个符号的 strRefs 失效）。
                 if (nRefs <= 8192 && strRefCursor + static_cast<uint64_t>(nRefs) * 4 <= size) {
-                    sym.strRefs.resize(nRefs);
-                    for (uint32_t r = 0; r < nRefs; ++r) {
-                        std::memcpy(&sym.strRefs[r], data + strRefCursor + r * 4, 4);
+                    if (nRefs > 0) {
+                        sym.strRefOff = static_cast<uint32_t>(strRefData.size());
+                        sym.strRefCount = nRefs;
+                        strRefData.resize(sym.strRefOff + nRefs);
+                        std::memcpy(strRefData.data() + sym.strRefOff, data + strRefCursor, static_cast<size_t>(nRefs) * 4);
+                        strRefCursor += static_cast<size_t>(nRefs) * 4;
                     }
-                    strRefCursor += static_cast<size_t>(nRefs) * 4;
                 } else {
                     strRefCursor = 0;   // 失步：丢弃剩余 strRefs
-                    sym.strRefs.clear();
+                    sym.strRefOff = 0;
+                    sym.strRefCount = 0;
                 }
             } else {
                 strRefCursor = 0;
@@ -777,11 +797,12 @@ bool ParseModuleData(const uint8_t* data, size_t size, const ModuleDesc& m, cons
 
         const size_t idx = symbols.size();
         symbols.push_back(std::move(sym));
-        if (!symbols[idx].demangled.empty())
-            byDemangled.push_back(NameIndexEntry{ HashNameFnv1a(symbols[idx].demangled.c_str()), static_cast<uint32_t>(idx) });
-        if (!symbols[idx].mangled.empty())
-            byMangled.push_back(NameIndexEntry{ HashNameFnv1a(symbols[idx].mangled.c_str()), static_cast<uint32_t>(idx) });
+        if (symbols[idx].demangledOff != 0)
+            byDemangled.push_back(NameIndexEntry{ HashNameFnv1a(ArenaCStr(nameArena, symbols[idx].demangledOff)), static_cast<uint32_t>(idx) });
+        if (symbols[idx].mangledOff != 0)
+            byMangled.push_back(NameIndexEntry{ HashNameFnv1a(ArenaCStr(nameArena, symbols[idx].mangledOff)), static_cast<uint32_t>(idx) });
     }
+    strRefData.shrink_to_fit();
     auto sortNameIndex = [](NameIndex& ni) {
         std::sort(ni.begin(), ni.end(), [](const NameIndexEntry& a, const NameIndexEntry& b) {
             return a.hash != b.hash ? (a.hash < b.hash) : (a.symIdx < b.symIdx);
@@ -805,12 +826,15 @@ bool ParseModuleData(const uint8_t* data, size_t size, const ModuleDesc& m, cons
     g_oldPdata = std::move(oldPdata);
     g_oldFingerprint = ComputeTableFingerprint(g_oldPdata);
     g_symbols = std::move(symbols);
+    g_nameArena = std::move(nameArena);
     g_byDemangled = std::move(byDemangled);
     g_byMangled = std::move(byMangled);
     g_headHashByRva = std::move(headHashByRva);
     g_aobData = std::move(aobData);
     g_aobByRva = std::move(aobByRva);
-    g_strings = std::move(strings);
+    g_stringArena = std::move(stringArena);
+    g_stringOffsets = std::move(stringOffsets);
+    g_strRefData = std::move(strRefData);
     g_viceData = std::move(viceData);
     g_aobOrder = std::move(aobOrder);
     g_baseSizeOfImage = m.baseSizeOfImage;
@@ -833,12 +857,15 @@ bool ParseModuleToContext(const uint8_t* data, size_t size, const ModuleDesc& m,
         ctx.baseTimeDateStamp = g_baseTimeDateStamp;
         ctx.oldPdata = std::move(g_oldPdata);
         ctx.symbols = std::move(g_symbols);
+        ctx.nameArena = std::move(g_nameArena);
         ctx.byDemangled = std::move(g_byDemangled);
         ctx.byMangled = std::move(g_byMangled);
         ctx.headHashByRva = std::move(g_headHashByRva);
         ctx.aobData = std::move(g_aobData);
         ctx.aobByRva = std::move(g_aobByRva);
-        ctx.strings = std::move(g_strings);
+        ctx.stringArena = std::move(g_stringArena);
+        ctx.stringOffsets = std::move(g_stringOffsets);
+        ctx.strRefData = std::move(g_strRefData);
         ctx.viceData = std::move(g_viceData);
         ctx.aobOrder = std::move(g_aobOrder);
         ctx.oldFingerprint = g_oldFingerprint;
@@ -1487,7 +1514,7 @@ std::vector<uint32_t> AlignTables(
 
     // 字符串反查提前：字符串是内容证据，比 64 字节 AOB 更强，先占槽位。
     // 它只写 leafMap，不动 pdata 的 mapping；AOB 阶段会把这里占住的槽位视为已用。
-    if (earlyLeaf != nullptr && !g_symbols.empty() && !g_strings.empty() && newBase != nullptr) {
+    if (earlyLeaf != nullptr && !g_symbols.empty() && !g_stringOffsets.empty() && newBase != nullptr) {
         const size_t strEarly = ResolveLeavesByStrings(oldTable, mapping, newTable,
             newBase, newImageSize, *earlyLeaf);
         if (strEarly != 0) {
@@ -2241,7 +2268,7 @@ size_t ResolveLeavesByStrings(
     const std::vector<PdataSig>& newTable,
     const uint8_t* newBase, uint32_t newImageSize,
     std::unordered_map<uint32_t, uint32_t>& leafMap) {
-    if (newBase == nullptr || newImageSize < 0x200 || g_symbols.empty() || g_strings.empty()) {
+    if (newBase == nullptr || newImageSize < 0x200 || g_symbols.empty() || g_stringOffsets.empty()) {
         return 0;
     }
     // 已匹配集合（按 old_rva）
@@ -2344,7 +2371,7 @@ size_t ResolveLeavesByStrings(
     // 3) 逐个未匹配符号：字符串 -> 候选 -> AOB 验证
     size_t hit = 0;
     for (const Symbol& sym : g_symbols) {
-        if (sym.kind != 0 || sym.strRefs.empty()) continue;
+        if (sym.kind != 0 || sym.strRefCount == 0) continue;
         if (done.count(sym.old_rva) != 0 || leafMap.count(sym.old_rva) != 0) continue;
         // AOB 指纹改成"有就用、没有也能走"：交集唯一本身已经是强证据，
         // 之前没有 AOB 就整条丢弃，白丢了最有把握的那批。
@@ -2371,9 +2398,10 @@ size_t ResolveLeavesByStrings(
         std::vector<std::unordered_set<uint32_t>> perStr;   // 每条字符串各自的宿主集合（投票用）
         bool firstStr = true;
         const uint32_t textRva = static_cast<uint32_t>(text->VirtualAddress);
-        for (uint32_t si : sym.strRefs) {
-            if (si >= g_strings.size()) continue;
-            const std::string& str = g_strings[si];
+        for (uint32_t r = 0; r < sym.strRefCount; ++r) {
+            const uint32_t si = g_strRefData[sym.strRefOff + r];
+            if (si >= g_stringOffsets.size()) continue;
+            const std::string str(g_stringArena.data() + g_stringOffsets[si]);
             if (str.size() < kMinStrLen) continue;
             const std::string ns = NormBuildPath(str);
             const auto sit = strAt.find(fnv(reinterpret_cast<const uint8_t*>(ns.data()), ns.size()));
@@ -3420,6 +3448,10 @@ void ResetAllParsedState() {
     g_contexts.clear();
     g_oldPdata.clear();
     g_symbols.clear();
+    g_nameArena.clear();
+    g_stringArena.clear();
+    g_stringOffsets.clear();
+    g_strRefData.clear();
     g_byDemangled.clear();
     g_byMangled.clear();
     g_headHashByRva.clear();
@@ -3441,6 +3473,10 @@ void ClearTempGlobals() {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_oldPdata.clear();
     g_symbols.clear();
+    g_nameArena.clear();
+    g_stringArena.clear();
+    g_stringOffsets.clear();
+    g_strRefData.clear();
     g_byDemangled.clear();
     g_byMangled.clear();
     g_headHashByRva.clear();
@@ -4294,12 +4330,15 @@ static void RestoreContextFromGlobals(uint32_t imageId) {
         ContextState& ctx = it->second;
         ctx.oldPdata = std::move(g_oldPdata);
         ctx.symbols = std::move(g_symbols);
+        ctx.nameArena = std::move(g_nameArena);
         ctx.byDemangled = std::move(g_byDemangled);
         ctx.byMangled = std::move(g_byMangled);
         ctx.headHashByRva = std::move(g_headHashByRva);
         ctx.aobData = std::move(g_aobData);
         ctx.aobByRva = std::move(g_aobByRva);
-        ctx.strings = std::move(g_strings);
+        ctx.stringArena = std::move(g_stringArena);
+        ctx.stringOffsets = std::move(g_stringOffsets);
+        ctx.strRefData = std::move(g_strRefData);
         ctx.viceData = std::move(g_viceData);
         ctx.aobOrder = std::move(g_aobOrder);
         ctx.oldFingerprint = g_oldFingerprint;
@@ -4380,11 +4419,10 @@ static bool BuildNewTableFromBase(uint32_t imageId, const uint8_t* imageBase, bo
         // ctx 后就再没搬回来，三个基于 vices 的阶段全在空数据上跑。
         g_viceData = std::move(ctx.viceData);
         g_aobOrder = std::move(ctx.aobOrder);
-        // 同一个坑又踩了一次：strings 解析后被 move 进 ctx，建表时没搬回来，
-        // 于是 ResolveLeavesByStrings 一直在空池上跑（日志里的 "[stage] strings 0.0 ms"
-        // 和从不出现的 "early string recovery" 就是这个）。离线镜像能靠它定位 3,076 条，
-        // 运行时却一条都拿不到，传播的种子也就少了一大截。
-        g_strings = std::move(ctx.strings);
+        g_nameArena = std::move(ctx.nameArena);
+        g_stringArena = std::move(ctx.stringArena);
+        g_stringOffsets = std::move(ctx.stringOffsets);
+        g_strRefData = std::move(ctx.strRefData);
         g_oldFingerprint = ctx.oldFingerprint;
         g_baseSizeOfImage = ctx.baseSizeOfImage;
         g_baseTimeDateStamp = ctx.baseTimeDateStamp;
@@ -4551,6 +4589,13 @@ void CompactAfterInit(uint32_t activeExeImageId) {
 
     // 同时清掉全局暂存容器容量
     std::vector<PdataSig>().swap(g_oldPdata);
+    std::vector<Symbol>().swap(g_symbols);
+    std::vector<char>().swap(g_nameArena);
+    std::vector<char>().swap(g_stringArena);
+    std::vector<uint32_t>().swap(g_stringOffsets);
+    std::vector<uint32_t>().swap(g_strRefData);
+    NameIndex().swap(g_byDemangled);
+    NameIndex().swap(g_byMangled);
     std::vector<PdataSig>().swap(g_newPdata);
     std::vector<uint32_t>().swap(g_map);
     std::vector<uint8_t>().swap(g_aobData);
@@ -4616,9 +4661,9 @@ uintptr_t CorrectByName(uint32_t imageId, const char* name) {
     const auto it = g_contexts.find(imageId);
     if (it == g_contexts.end()) return 0;
     const ContextState& ctx = it->second;
-    size_t symIdx = FindInNameIndex(ctx.byDemangled, ctx.symbols, false, name);
+    size_t symIdx = FindInNameIndex(ctx.byDemangled, ctx.symbols, ctx.nameArena, false, name);
     if (symIdx == SIZE_MAX) {
-        symIdx = FindInNameIndex(ctx.byMangled, ctx.symbols, true, name);
+        symIdx = FindInNameIndex(ctx.byMangled, ctx.symbols, ctx.nameArena, true, name);
     }
     if (symIdx == SIZE_MAX || symIdx >= ctx.symbols.size()) return 0;
     const uint32_t oldRva = ctx.symbols[symIdx].old_rva;
@@ -4647,8 +4692,9 @@ bool LookupFunctionByRva(uint32_t imageId, uintptr_t rva, uintptr_t& outStartRva
     if (bestIdx == SIZE_MAX) return false;
     outStartRva = best;
     const Symbol& s = ctx.symbols[bestIdx];
-    const std::string& name = !s.demangled.empty() ? s.demangled : s.mangled;
-    strncpy_s(outName, nameCap, name.c_str(), _TRUNCATE);
+    const char* name = (s.demangledOff != 0) ? ArenaCStr(ctx.nameArena, s.demangledOff)
+                                             : ArenaCStr(ctx.nameArena, s.mangledOff);
+    strncpy_s(outName, nameCap, name, _TRUNCATE);
     return true;
 }
 
@@ -4661,16 +4707,17 @@ bool GetFunctionStrings(uint32_t imageId, uintptr_t rva,
     auto it = g_contexts.find(imageId);
     if (it == g_contexts.end() || !it->second.loaded) return false;
     const ContextState& ctx = it->second;
-    if (ctx.strings.empty()) return false;
+    if (ctx.stringOffsets.empty()) return false;
     const uint32_t want = static_cast<uint32_t>(rva);
     for (const Symbol& sym : ctx.symbols) {
         if (sym.kind != 0 || sym.old_rva != want) continue;
-        if (sym.strRefs.empty()) return false;
+        if (sym.strRefCount == 0) return false;
         uint32_t n = 0;
-        for (uint32_t idx : sym.strRefs) {
+        for (uint32_t r = 0; r < sym.strRefCount; ++r) {
             if (n >= maxCount) break;
-            if (idx >= ctx.strings.size()) continue;   // 越界索引直接跳过（防御坏库）
-            out[n++] = ctx.strings[idx].c_str();
+            const uint32_t idx = ctx.strRefData[sym.strRefOff + r];
+            if (idx >= ctx.stringOffsets.size()) continue;   // 越界索引直接跳过（防御坏库）
+            out[n++] = ctx.stringArena.data() + ctx.stringOffsets[idx];
         }
         if (outCount) *outCount = n;
         return n != 0;
@@ -4684,9 +4731,9 @@ bool CorrectVTableByName(uint32_t imageId, const char* name, uint32_t& outRva, u
     const auto it = g_contexts.find(imageId);
     if (it == g_contexts.end()) return false;
     const ContextState& ctx = it->second;
-    size_t symIdx = FindInNameIndex(ctx.byDemangled, ctx.symbols, false, name);
+    size_t symIdx = FindInNameIndex(ctx.byDemangled, ctx.symbols, ctx.nameArena, false, name);
     if (symIdx == SIZE_MAX) {
-        symIdx = FindInNameIndex(ctx.byMangled, ctx.symbols, true, name);
+        symIdx = FindInNameIndex(ctx.byMangled, ctx.symbols, ctx.nameArena, true, name);
     }
     if (symIdx == SIZE_MAX || symIdx >= ctx.symbols.size()) return false;
     const Symbol& sym = ctx.symbols[symIdx];
