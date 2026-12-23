@@ -435,13 +435,13 @@ bool LoaderHooks::InstallAll() {
         g_engineModuleSlot = nullptr;
         return rollback("GameCore module slot unavailable");
     }
-    if ((st = MH_CreateHook((LPVOID)loadDllAddr, &LoadDllDetour, (LPVOID*)&g_origLoadDLL))
+    if ((st = MH_CreateHook((LPVOID)loadDllAddr, reinterpret_cast<LPVOID>(&LoadDllDetour), (LPVOID*)&g_origLoadDLL))
             != MH_OK) {
         Logger::Error("LoadDLL MH_CreateHook failed: %s", MH_StatusToString(st));
         return rollback("LoadDLL create failed");
     }
     createdHooks.push_back((LPVOID)loadDllAddr);
-    if ((st = MH_CreateHook((LPVOID)unloadDllAddr, &UnloadDllDetour,
+    if ((st = MH_CreateHook((LPVOID)unloadDllAddr, reinterpret_cast<LPVOID>(&UnloadDllDetour),
             (LPVOID*)&g_origUnloadDLL)) != MH_OK) {
         return rollback("UnloadDLL create failed");
     }

@@ -1,5 +1,5 @@
 #pragma once
-#include <Windows.h>
+#include <windows.h>
 #include <stddef.h>
 #include <stdint.h>
 #include "LoaderVersion.h"

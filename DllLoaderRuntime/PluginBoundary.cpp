@@ -4,7 +4,7 @@
 #include "Runtime.h"
 #include "../common/Logger.h"
 
-#include <Windows.h>
+#include <windows.h>
 #include <atomic>
 #include <cstring>
 #include <string.h>   // strnlen / memcpy 的全局声明（MSVC）

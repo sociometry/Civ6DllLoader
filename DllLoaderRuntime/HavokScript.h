@@ -1,6 +1,6 @@
 #pragma once
 #include <iostream>
-#include <Windows.h>
+#include <windows.h>
 
 // 推送前检查导入指针：HavokScript 导出缺失时静默跳过（InitHavokScript 已整体告警），
 // 不再把空指针调用放进游戏线程。

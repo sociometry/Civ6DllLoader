@@ -58,15 +58,19 @@ dist/
 # 审查报告（本地工作稿，不入版本管理）
 AUDIT_REPORT.md
 
-# third_party：保留 sqlite、hde、lzma；asmjit_src 仅保留 asmjit 子目录，其余不纳入版本管理
+# third_party：保留 sqlite、hde、lzma、minhook；asmjit_src 仅保留 asmjit 子目录，其余不纳入版本管理
 third_party/*
 !third_party/sqlite/
 !third_party/hde/
 !third_party/lzma/
+!third_party/minhook/
 !third_party/asmjit_src/
 third_party/asmjit_src/*
 !third_party/asmjit_src/asmjit/
 !third_party/asmjit_src/asmjit/x86/
+
+# CMake out-of-tree/in-tree build
+build/
 
 # ---- tools/：默认整目录忽略，只放行下面逐个列出的既有工具 ----
 # 这里放的是本地工具链与一次性脚本，全量纳入版本管理会让临时产物、构建缓存、

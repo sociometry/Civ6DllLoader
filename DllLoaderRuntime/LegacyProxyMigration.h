@@ -1,5 +1,5 @@
 #pragma once
-#include <Windows.h>
+#include <windows.h>
 
 // 通道②：把"以历史代理名 version.dll 安装的 loader"搬到自己名下（winmm.dll）。
 //

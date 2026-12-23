@@ -631,7 +631,7 @@ bool UiInject::Install() {
         return false;
     }
 
-    st = MH_CreateHook((LPVOID)loadUiAddr, &LoadUiDetour, (LPVOID*)&g_origLoadUI);
+    st = MH_CreateHook((LPVOID)loadUiAddr, reinterpret_cast<LPVOID>(&LoadUiDetour), (LPVOID*)&g_origLoadUI);
     if (st != MH_OK) {
         Logger::Error("UiInject: LoadUI MH_CreateHook failed: %s", MH_StatusToString(st));
         return false;

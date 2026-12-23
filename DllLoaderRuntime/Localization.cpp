@@ -1,7 +1,7 @@
 #include "pch.h"
 #include "Localization.h"
 #include "../common/Logger.h"
-#include <Windows.h>
+#include <windows.h>
 #include <cstring>
 
 namespace Localization {

@@ -6,7 +6,7 @@
 #include "HookEngine.h"   // OverlapsHookPrologueLocked（与装钩侧的仲裁，review #2）
 #include "Runtime.h"      // MinHookMutex：两侧仲裁必须在同一临界区里完成
 
-#include <Windows.h>
+#include <windows.h>
 
 #include "../common/Logger.h"
 

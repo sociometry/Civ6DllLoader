@@ -2,7 +2,7 @@
 
 #include "PristineImage.h"
 
-#include <Windows.h>
+#include <windows.h>
 #include <algorithm>
 #include <cstring>
 #include <mutex>

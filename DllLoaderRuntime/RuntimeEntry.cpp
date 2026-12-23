@@ -36,6 +36,7 @@
 #include "Localization.h"
 #include "BootGuard.h"
 #include "MatchSplash.h"
+#include "../common/ProtonCompat.h"
 
 namespace {
 
@@ -128,6 +129,9 @@ __declspec(noinline) static bool WorkerMainBody() {
     // 1) 日志先行：后面的"改名 → 自更新"都要写日志，而 Logger::Init 原本埋在 InitEarly
     //    里，挪早一步。InitEarly 里还会再 Init 一次（append），只是多一行，无害。
     Logger::Init(L"Civ6DllLoader_Loader.log");
+    if (const char* wineVer = ProtonCompat::WineVersion()) {
+        Logger::Log("WorkerMain: running under Wine/Proton (%s)", wineVer);
+    }
     CrashCallStack::InstallExceptionLogger();
 
     // 1.1) 旧代理名迁移（通道②）：本模块若仍以历史代理名 version.dll 装着，就在这里把自己

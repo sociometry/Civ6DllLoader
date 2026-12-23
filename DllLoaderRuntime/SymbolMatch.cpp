@@ -52,9 +52,10 @@
 
 #include <tlhelp32.h>
 
-#include <Windows.h>
+#include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <iterator>
 #include <cstdlib>
@@ -81,6 +82,14 @@ namespace SymbolMatch {
 //   - NormalizedSizeOfImage：只用于【构建身份判定】（本文件的 headerIdentity，以及
 //     Civ6DLLHookLoaderAPI.cpp 的 exe 版本锚 ExeMatchesAnchor）。
 namespace {
+
+inline DWORD RuntimeFunctionUnwindRva(const RUNTIME_FUNCTION& rf) {
+#if defined(_MSC_VER)
+    return rf.UnwindInfoAddress;
+#else
+    return rf.UnwindData;
+#endif
+}
 
 // 只认 .bind。它的语义明确、位置固定（末节），不会误伤 GameCore 末尾的 .reloc；
 // 不用"末节且非代码段"之类的启发式，那是会误伤的。
@@ -926,18 +935,19 @@ bool ParseNewPdataFromBase(const uint8_t* base, std::vector<PdataSig>& outTable,
     for (size_t i = 0; i < count; ++i) {
         RUNTIME_FUNCTION rf{};
         std::memcpy(&rf, base + exc.VirtualAddress + i * sizeof(RUNTIME_FUNCTION), sizeof(rf));
+        const DWORD unwindRva = RuntimeFunctionUnwindRva(rf);
         if (rf.BeginAddress == 0 || rf.EndAddress <= rf.BeginAddress ||
-            rf.EndAddress > imageSize || rf.UnwindInfoAddress == 0) {
+            rf.EndAddress > imageSize || unwindRva == 0) {
             ++skipped;
             continue;
         }
         // unwind_hash：UNWIND_INFO 前 len 字节；
         // len = 4 + 2*CountOfUnwindCodes + (CountOfUnwindCodes&1)*2（CountOfUnwindCodes 为第 3 字节）
-        if (static_cast<uint64_t>(rf.UnwindInfoAddress) + 4 > imageSize) { ++skipped; continue; }
-        const uint8_t* unwind = base + rf.UnwindInfoAddress;
+        if (static_cast<uint64_t>(unwindRva) + 4 > imageSize) { ++skipped; continue; }
+        const uint8_t* unwind = base + unwindRva;
         const uint8_t countOfCodes = unwind[2];
         const uint32_t len = 4u + 2u * countOfCodes + ((countOfCodes & 1u) ? 2u : 0u);
-        if (static_cast<uint64_t>(rf.UnwindInfoAddress) + len > imageSize) { ++skipped; continue; }
+        if (static_cast<uint64_t>(unwindRva) + len > imageSize) { ++skipped; continue; }
         // unwind[1] = SizeOfProlog（UNWIND_INFO offset 1，1 字节），用于 head-hash 的 size 口径
         PdataSig e{ rf.BeginAddress, rf.EndAddress - rf.BeginAddress, NormHash::Fnv1a64(unwind, len), unwind[1] };
         table.push_back(e);
@@ -2083,7 +2093,7 @@ static uint32_t ChainPrimaryRva(const uint8_t* newBase, uint32_t newImageSize,
             std::memcpy(&rf, tab + mid * sizeof(RUNTIME_FUNCTION), sizeof(rf));
             if (rf.BeginAddress < begin) lo = mid + 1;
             else if (rf.BeginAddress > begin) hi = mid;
-            else return rf.UnwindInfoAddress;
+            else return RuntimeFunctionUnwindRva(rf);
         }
         return 0;
     };

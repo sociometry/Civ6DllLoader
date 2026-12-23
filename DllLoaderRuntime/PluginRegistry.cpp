@@ -2,7 +2,7 @@
 #include "LoaderCore.h"
 #include "PluginTableAccess.h"
 
-#include <Windows.h>
+#include <windows.h>
 #include <algorithm>
 #include <filesystem>
 #include <cwctype>

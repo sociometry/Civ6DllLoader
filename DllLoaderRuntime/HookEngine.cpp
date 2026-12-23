@@ -2,7 +2,7 @@
 #include "HookEngine.h"
 #include "LoaderCore.h"
 
-#include <Windows.h>
+#include <windows.h>
 #include <algorithm>
 #include <cstring>
 #include <map>

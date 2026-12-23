@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <thread>
+#include "../common/ProtonCompat.h"
 
 namespace MatchSplash {
 namespace {
@@ -15,7 +16,7 @@ constexpr wchar_t kClassName[] = L"Civ6DllLoaderMatchSplash";
 
 std::thread g_thread;
 std::atomic<bool> g_stop{false};
-HWND g_hwnd = nullptr;
+std::atomic<HWND> g_hwnd{nullptr};
 
 constexpr wchar_t kText[] =
     L"检测到游戏版本更新，正在进行跨函数匹配，请勿关闭游戏。\n"
@@ -88,7 +89,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
         PostQuitMessage(0);
         return 0;
     case WM_DESTROY:
-        g_hwnd = nullptr;
+        g_hwnd.store(nullptr, std::memory_order_release);
         return 0;
     default:
         break;
@@ -113,17 +114,25 @@ void ThreadMain() {
     const int x = wa.left + ((wa.right - wa.left) - W) / 2;
     const int y = wa.top + ((wa.bottom - wa.top) - H) / 2;
 
+    if (g_stop.load(std::memory_order_acquire)) return;
+
     // 无 WS_SYSMENU -> 标题栏没有关闭按钮
-    g_hwnd = CreateWindowExW(
+    HWND hwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         kClassName, L"Civ6DllLoader",
         WS_POPUP | WS_CAPTION | WS_BORDER,
         x, y, W, H,
         nullptr, nullptr, wc.hInstance, nullptr);
-    if (!g_hwnd) return;
+    if (!hwnd) return;
+    g_hwnd.store(hwnd, std::memory_order_release);
 
-    ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);   // 不抢焦点
-    UpdateWindow(g_hwnd);
+    if (g_stop.load(std::memory_order_acquire)) {
+        DestroyWindow(hwnd);
+        return;
+    }
+
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);   // 不抢焦点
+    UpdateWindow(hwnd);
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -135,6 +144,7 @@ void ThreadMain() {
 }  // namespace
 
 void Show() {
+    if (ProtonCompat::PopupsSuppressed()) return;
     if (g_thread.joinable()) return;   // 已在显示
     g_stop.store(false, std::memory_order_release);
     g_thread = std::thread(ThreadMain);
@@ -143,7 +153,9 @@ void Show() {
 void Close() {
     if (!g_thread.joinable()) return;
     g_stop.store(true, std::memory_order_release);
-    if (g_hwnd) PostMessageW(g_hwnd, kMsgQuit, 0, 0);
+    if (HWND h = g_hwnd.load(std::memory_order_acquire)) {
+        PostMessageW(h, kMsgQuit, 0, 0);
+    }
     g_thread.join();
 }
 

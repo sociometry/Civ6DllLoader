@@ -14,7 +14,7 @@
 #include <optional>
 #include <string>
 
-#include <Windows.h>
+#include <windows.h>
 
 #include "PluginDomain.h"      // PluginDomain::CallerPluginInfo
 

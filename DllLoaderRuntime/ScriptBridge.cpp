@@ -1,7 +1,7 @@
 #include "pch.h"
 #include "ScriptBridge.h"
 
-#include <Windows.h>
+#include <windows.h>
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -176,7 +176,7 @@ ProxyTypes::RegisterScriptDataForUI g_origRegisterScriptDataForUI = nullptr;
     do { \
         if (!ValidateLuaState((L), #fnPtr)) return; \
         if (!(fnPtr)) { WarnHksImportMissing(#fnPtr); return; } \
-        return (fnPtr)(reinterpret_cast<hks::lua_State*>(L), __VA_ARGS__); \
+        return (fnPtr)(reinterpret_cast<hks::lua_State*>(L) __VA_OPT__(,) __VA_ARGS__); \
     } while (0)
 
 #define HKS_GUARD_RET0(fnPtr, fallback, L) \

@@ -2,7 +2,7 @@
 
 #include "../common/HookAPI.h"
 
-#include <Windows.h>
+#include <windows.h>
 #include <cstddef>
 #include <cstdint>
 

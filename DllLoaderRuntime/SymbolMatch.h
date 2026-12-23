@@ -1,6 +1,6 @@
 #pragma once
 #include <cstdint>
-#include <Windows.h>
+#include <windows.h>
 
 #include "../common/HookAPI.h"   // HookImageId
 

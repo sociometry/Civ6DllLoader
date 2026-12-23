@@ -2,7 +2,7 @@
 #include "PluginDomain.h"
 #include "PluginTableAccess.h"
 
-#include <Windows.h>
+#include <windows.h>
 
 #include "ImageAddress.h"
 #include "TeardownWindow.h"
