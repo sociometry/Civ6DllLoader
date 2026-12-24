@@ -860,8 +860,11 @@ void LoaderCore::LoadPluginsOf(PluginCategory cat, const std::vector<std::wstrin
     // 整批的耗时：单个插件的耗时也各自量（见 LoadPluginDllInternal），
     // 但两者不重叠 —— 这里只包 for 循环，嵌套的 scope 会各记一笔。
     const int64_t profBatch = Profiler::Begin("LoadPluginsOf(batch)");
-    for (const auto& wpath : candidates) {
-        LoadSinglePlugin(wpath);
+    {
+        HookEngine::HookBatchScope pluginBatch;
+        for (const auto& wpath : candidates) {
+            LoadSinglePlugin(wpath);
+        }
     }
     Profiler::End("LoadPluginsOf(batch)", profBatch, PluginDomain::CategoryNameForLog(cat));
 }

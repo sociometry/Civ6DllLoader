@@ -2,6 +2,7 @@
 #include "PluginBoundary.h"
 
 #include "Runtime.h"
+#include "SafeProbe.h"
 #include "../common/Logger.h"
 
 #include <windows.h>
@@ -54,26 +55,11 @@ void ReportLockedAccess(const char* what) {
 // 只允许 POD 局部变量：这些函数里不能出现任何需要展开的 C++ 对象（MSVC C2712）。
 
 __declspec(noinline) bool TryReadRaw(const void* src, void* dst, size_t len, size_t maxLen) {
-    if (!src || !dst || len == 0 || len > maxLen) return false;
-    __try {
-        memcpy(dst, src, len);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    return SafeProbe::TryReadRaw(src, dst, len, maxLen);
 }
 
 __declspec(noinline) bool TryStrLenRaw(const char* s, size_t limit, size_t& outLen) {
-    outLen = 0;
-    if (!s || limit == 0) return false;
-    __try {
-        const size_t n = strnlen(s, limit);
-        if (n >= limit) return false;   // 限长内找不到结尾符 -> 当成坏数据
-        outLen = n;
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    return SafeProbe::TryStrLenRaw(s, limit, &outLen);
 }
 
 // ---------------------------------------------------------------- 组合

@@ -6,6 +6,7 @@
 #include "../common/RestartGame.h"
 #include "../common/RuntimePackage.h"
 #include "../common/Logger.h"
+#include "../common/ProtonCompat.h"
 
 #include <algorithm>
 #include <cwchar>
@@ -77,6 +78,12 @@ bool BetterThan(const RuntimeCandidate& a, const RuntimeCandidate& b) {
 }  // namespace
 
 void CheckAndApplyUpdate() {
+    if (ProtonCompat::IsWine()) {
+        // Under Wine/Proton, winmm.dll is a Proton-specific proxy; never overwrite it with
+        // a Windows-only Workshop runtime carrying \\.\GLOBALROOT forwarders.
+        Logger::Log("LoaderUpdate: skipped on Wine/Proton (managed by Proton install)");
+        return;
+    }
     // a. 自身路径与 exe 目录（文件名非 winmm.dll 的异常场合直接退出）
     std::wstring selfPath, exeDir;
     if (!GetSelfPath(selfPath, exeDir)) {
@@ -166,8 +173,10 @@ void CheckAndApplyUpdate() {
         L"★ Civ6 DLL Loader updated: v%u.%u.%u -> v%u.%u.%u. Click OK to restart the game now. ★",
         cmajor, cminor, cpatch, major, minor, patch,
         cmajor, cminor, cpatch, major, minor, patch);
-    MessageBoxW(nullptr, msg, L"Civ6 DLL Loader — Update Ready",
-        MB_OK | MB_ICONWARNING | MB_SYSTEMMODAL | MB_TOPMOST | MB_SETFOREGROUND);
+    if (!ProtonCompat::SuppressModalPopups()) {
+        MessageBoxW(nullptr, msg, L"Civ6 DLL Loader — Update Ready",
+            MB_OK | MB_ICONWARNING | MB_SYSTEMMODAL | MB_TOPMOST | MB_SETFOREGROUND);
+    }
     if (!RestartGame::LaunchAndExit()) {
         Logger::Error("LoaderUpdate: restart failed err=%lu; session continues", GetLastError());
     }

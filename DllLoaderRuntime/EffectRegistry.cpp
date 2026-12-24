@@ -9,6 +9,7 @@
 #include "AddressResolve.h"
 #include "ImageAddress.h"
 #include "PluginBoundary.h"
+#include "SafeProbe.h"
 #include "../common/Logger.h"
 #include "ScriptBridge.h"
 
@@ -353,9 +354,7 @@ void ResolveSubjects(const ModifierEffectDesc& desc, const void* subjectShared,
 	if (!subjectShared || !desc.subjectCount) return;
 
 	void* ptr = nullptr;
-	__try {
-		ptr = *static_cast<void* const*>(subjectShared);
-	} __except (EXCEPTION_EXECUTE_HANDLER) {
+	if (!SafeProbe::TryReadPtr(subjectShared, &ptr)) {
 		Logger::Error("EffectRegistry: subject shared_ptr unreadable (%p)", subjectShared);
 		return;
 	}

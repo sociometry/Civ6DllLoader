@@ -2,10 +2,17 @@
 //
 // 两部分：
 //  1) ExtractResources：把 RCDATA 内嵌的 Civ6DllLoader_FrontEndUI.{lua,xml} 释放到
-//     <exe目录>\Civ6DllLoader\（文件已存在则跳过，用户可在磁盘编辑）。
+//     <exe目录>\Civ6DllLoader\UI\（独立只读子目录，与 config.ini / boot_*.state /
+//     pdata_cache*.bin 所在的 <exe目录>\Civ6DllLoader\ 隔离；文件已存在则跳过）。
+//     必须隔离的原因：Civ6 ForgeUI 会对每个已加载 UI 文件的直接父目录注册
+//     FindFirstChangeNotificationW(dir, FALSE, FILE_NOTIFY_CHANGE_LAST_WRITE) +
+//     RegisterWaitForSingleObject(..., flags=0)。若 UI 与运行期写入文件同目录，
+//     BootGuard::MarkReady() 等写操作会触发目录通知；在 Wine/Proton + ntsync 下
+//     waitqueue 线程会以百万次/秒反复提交回调并向 wineserver 泄漏海量 dir_fd_ops
+//     async 对象，导致 wineserver 100% CPU 阻塞整游戏。
 //  2) Install：MinHook detour MainMenuState::LoadUI（RVA 0x89F80）。主菜单 FrontEnd
 //     context 就绪后：
-//       a) 注入根容器 context（Civ6DllLoader/Civ6DllLoader_FrontEndUI，lua 留空），
+//       a) 注入根容器 context（Civ6DllLoader/UI/Civ6DllLoader_FrontEndUI，lua 留空），
 //          挂到 FrontEnd 下（其 xml 的 Name = AdditionalFrontEndUI）；
 //       b) 遍历已启用 Mod 的目录树，按文件名收集 FrontEndUI_*.xml（不读 .modinfo），
 //          逐个用 AllocateControl<LuaContext> + ChangeParent + Initialize（虚表 +0x200）
@@ -19,12 +26,14 @@
 #include "UiInject.h"
 #include "ImageAddress.h"
 #include "Runtime.h"
+#include "SafeProbe.h"
 #include "LoaderCore.h"
 #include "../common/Logger.h"
 #include "BootGuard.h"
 #include "../common/Profiler.h"
 #include "../common/EnabledMods.h"
 #include "ScriptBridge.h"
+#include "PristineImage.h"
 #include "MinHook.h"
 
 #include <algorithm>
@@ -51,9 +60,12 @@ constexpr int kXmlResourceId = 104;
 
 constexpr const wchar_t* kLuaFileName = L"Civ6DllLoader_FrontEndUI.lua";
 constexpr const wchar_t* kXmlFileName = L"Civ6DllLoader_FrontEndUI.xml";
-constexpr const wchar_t* kExtractDir = L"Civ6DllLoader";
-// 传给 LuaContext::Initialize 的根容器 base name（不带 .xml；LoadXML 自动补 .xml + 同目录 .lua）
-constexpr const wchar_t* kUiBaseName = L"Civ6DllLoader/Civ6DllLoader_FrontEndUI";
+constexpr const wchar_t* kExtractParentDir = L"Civ6DllLoader";
+constexpr const wchar_t* kExtractDir = L"Civ6DllLoader\\UI";
+// 传给 LuaContext::Initialize 的根容器 base name（不带 .xml；LoadXML 自动补 .xml + 同目录 .lua）。
+// 必须放在独立子目录 Civ6DllLoader/UI/ 下，与运行期会写入的 config.ini / boot_*.state /
+// pdata_cache*.bin 隔离，防止触发 ForgeUI 的 FindFirstChangeNotificationW 监控器。
+constexpr const wchar_t* kUiBaseName = L"Civ6DllLoader/UI/Civ6DllLoader_FrontEndUI";
 
 // ---- exe 域取址表（双版本）----
 // 函数取址只写 RVA，由 SymbolMatch 矫正；数据槽定位仍需 AOB（见 kAob_UIManager）。
@@ -105,6 +117,7 @@ std::atomic<bool> g_refreshRequested{ true };
 std::atomic<bool> g_injectionInProgress{ false };
 void* g_frontEndContext = nullptr;
 void* g_rootContext = nullptr;
+void* g_uiManagerSlot = nullptr;
 LoadUiFn g_origLoadUI = nullptr;
 
 // 进程 exe 所在目录（去文件名段）。失败返回空串。
@@ -219,11 +232,12 @@ bool ReplaceWholeFile(const std::wstring& path, const void* data, size_t len) {
     return true;
 }
 
-// 释放单个资源到 <exe目录>\Civ6DllLoader\<fileName>。
+// 释放单个资源到 <exe目录>\Civ6DllLoader\UI\<fileName>。
 // 是否覆盖由文件头版本标记决定，见上面 kUiResourceVersion 处的说明。
 void ExtractOne(HMODULE module, int id, const wchar_t* fileName) {
     std::wstring dir = GetExeDir();
     if (dir.empty()) return;
+    std::wstring parentDir = dir + L"\\" + kExtractParentDir;
     std::wstring subdir = dir + L"\\" + kExtractDir;
     std::wstring target = subdir + L"\\" + fileName;
 
@@ -242,6 +256,10 @@ void ExtractOne(HMODULE module, int id, const wchar_t* fileName) {
     std::vector<uint8_t> data;
     if (!ReadResourceData(module, id, data)) {
         Logger::Error("UiInject: RCDATA %d 读取失败", id);
+        return;
+    }
+    if (!CreateDirectoryW(parentDir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+        Logger::Error("UiInject: 创建目录 %ls 失败 err=%lu", parentDir.c_str(), GetLastError());
         return;
     }
     if (!CreateDirectoryW(subdir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
@@ -396,13 +414,7 @@ __declspec(noinline) bool CallDestroyChildSafe(DestroyChildFn fn, void* parent, 
 }
 
 __declspec(noinline) bool ReadPointerSafe(const void* address, void** value) {
-    if (!address || !value) return false;
-    __try {
-        *value = *reinterpret_cast<void* const*>(address);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    return SafeProbe::TryReadPtr(address, value);
 }
 
 __declspec(noinline) bool CallLuaInitSafe(LuaInitFn fn, void* ctx, const wchar_t* baseName) {
@@ -473,7 +485,12 @@ void InjectFrontEndUi(void* state) {
     void* mgr = nullptr;
     void* frontEnd = nullptr;
     {
-        void* slot = LoaderCore::ResolveDataByAobCore(ExeImage(), kAob_UIManager);
+        void* slot = g_uiManagerSlot;
+        if (!slot) {
+            slot = LoaderCore::ResolveDataByAobCore(ExeImage(), kAob_UIManager);
+            g_uiManagerSlot = slot;
+            PristineImage::Reset(ExeImage());
+        }
         if (!slot || !Runtime::IsReadableSpan(slot, sizeof(void*))) {
             Logger::Log("UiInject: UIManager 全局不可读，放弃注入");
             if (refresh) g_refreshRequested.store(true, std::memory_order_release);
@@ -644,5 +661,6 @@ bool UiInject::Install() {
     }
     Logger::Log("UiInject: MainMenuState::LoadUI hook 已安装 (0x%llX)",
                 static_cast<unsigned long long>(loadUiAddr));
+    g_uiManagerSlot = LoaderCore::ResolveDataByAobCore(ExeImage(), kAob_UIManager);
     return true;
 }

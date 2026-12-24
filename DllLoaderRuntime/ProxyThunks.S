@@ -8,14 +8,24 @@
 .extern ProxyResolveSlot
 
 .p2align 4
+.globl __civ6_proxy_resolve_trampoline
+.seh_proc __civ6_proxy_resolve_trampoline
 __civ6_proxy_resolve_trampoline:
     push rcx
+    .seh_pushreg rcx
     push rdx
+    .seh_pushreg rdx
     push r8
+    .seh_pushreg r8
     push r9
+    .seh_pushreg r9
     push r10
+    .seh_pushreg r10
     push r11
+    .seh_pushreg r11
     sub rsp, 0x68
+    .seh_stackalloc 0x68
+    .seh_endprologue
     movaps xmmword ptr [rsp + 0x20], xmm0
     movaps xmmword ptr [rsp + 0x30], xmm1
     movaps xmmword ptr [rsp + 0x40], xmm2
@@ -38,6 +48,7 @@ __civ6_proxy_resolve_trampoline:
     jmp rax
 .Lproxy_null:
     ret
+.seh_endproc
 
 .globl __civ6_proxy_stub_0
 __civ6_proxy_stub_0:

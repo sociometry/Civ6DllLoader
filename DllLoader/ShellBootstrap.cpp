@@ -5,6 +5,7 @@
 #include "../common/RestartGame.h"
 #include "../common/RuntimePackage.h"
 #include "../common/Logger.h"
+#include "../common/ProtonCompat.h"
 
 #include <algorithm>
 #include <string>
@@ -281,10 +282,12 @@ bool InstallLoaderIfMissing() {
     //    这一步失败也不回滚 —— winmm.dll 已经就位，顶多下个会话多一份旧副本要被迁移。
     RetireLegacyProxy(legacyDll, legacyOld);
 
-    MessageBoxW(nullptr,
-        L"Civ6 DLL Loader 已安装，点击确定立即重启游戏。\nCiv6 DLL Loader installed. Click OK to restart the game now.",
-        L"Civ6 DLL Loader",
-        MB_OK | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND);
+    if (!ProtonCompat::SuppressModalPopups()) {
+        MessageBoxW(nullptr,
+            L"Civ6 DLL Loader 已安装，点击确定立即重启游戏。\nCiv6 DLL Loader installed. Click OK to restart the game now.",
+            L"Civ6 DLL Loader",
+            MB_OK | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND);
+    }
     if (!RestartGame::LaunchAndExit()) {
         Logger::Error("InstallLoaderIfMissing: restart failed err=%lu; session continues", GetLastError());
     }

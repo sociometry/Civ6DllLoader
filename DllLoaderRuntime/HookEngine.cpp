@@ -19,6 +19,7 @@
 #include "PluginDomain.h"
 #include "PatchRegistry.h"     // 站点创建时的补丁区间仲裁（review #2）
 #include "Runtime.h"
+#include "SafeProbe.h"
 #include "ScriptBridge.h"      // WaitForDetourDrain / ResetForTeardown
 #include "AddressResolve.h"
 #include "TeardownWindow.h"
@@ -64,11 +65,30 @@ namespace HookEngine {
 // struct HookSite 的定义已移到 HookEngine.h（RemoveHookSiteRecordLocked 的签名要用它）。
 
 
-static std::map<void*, HookSite> g_hookSites;
+// Immortal process-lifetime singletons (never destroyed during DLL_PROCESS_DETACH):
+// stubs embed raw &HookSite pointers and execute from JitRuntime pages; tearing them down
+// while other threads (game / DXVK / VKD3D / TBB) are still exiting causes shutdown UAFs.
+static std::map<void*, HookSite>& HookSites() {
+    static auto* sites = new std::map<void*, HookSite>();
+    return *sites;
+}
 // 站点锁复用 Runtime::MinHookMutex()（不要再引第三个锁）。锁序固定 MinHook -> capture：
-// g_captureMutex 只保护派发侧数据（captureOuts / retiring / captureParamIndex）。
-static std::mutex g_captureMutex;
-static asmjit::JitRuntime g_captureRuntime;  // 统一 stub 的 JIT 分配器（永不 release）
+// CaptureMutex() 只保护派发侧数据（captureOuts / retiring / captureParamIndex）。
+static std::mutex& CaptureMutex() {
+    static auto* mtx = new std::mutex();
+    return *mtx;
+}
+static asmjit::JitRuntime& CaptureRuntime() {
+    static auto* rt = new asmjit::JitRuntime();  // 统一 stub 的 JIT 分配器（永不 release / 永不析构）
+    return *rt;
+}
+
+// Protected by Runtime::MinHookMutex().
+static int g_hookBatchDepth = 0;
+static std::vector<void*>& PendingBatchTargets() {
+    static auto* targets = new std::vector<void*>();
+    return *targets;
+}
 
 
 
@@ -182,7 +202,7 @@ static_assert(offsetof(HookSite, hasCapture) <= (std::numeric_limits<int32_t>::m
 static bool BuildHookHubStub(HookSite* site, void** outStub) {
     using namespace asmjit;
     CodeHolder code;
-    if (code.init(g_captureRuntime.environment(), g_captureRuntime.cpu_features()) != Error::kOk) {
+    if (code.init(CaptureRuntime().environment(), CaptureRuntime().cpu_features()) != Error::kOk) {
         return false;
     }
     x86::Assembler a(&code);
@@ -245,7 +265,7 @@ static bool BuildHookHubStub(HookSite* site, void** outStub) {
     a.ret();                                // 弹 nextTarget -> 跳过去，栈 = [RA]
 
     void* stub = nullptr;
-    if (g_captureRuntime.add(&stub, &code) != Error::kOk || !stub) {
+    if (CaptureRuntime().add(&stub, &code) != Error::kOk || !stub) {
         return false;
     }
     *outStub = stub;
@@ -260,10 +280,11 @@ static bool BuildHookHubStub(HookSite* site, void** outStub) {
 static HookSite* GetOrCreateHookSiteLocked(void* target, const char* why) {
     if (!target) return nullptr;
 
-    auto it = g_hookSites.find(target);
-    const bool created = (it == g_hookSites.end());
+    auto& sites = HookSites();
+    auto it = sites.find(target);
+    const bool created = (it == sites.end());
     if (created) {
-        it = g_hookSites.emplace(target, HookSite{}).first;
+        it = sites.emplace(target, HookSite{}).first;
     }
     HookSite* site = &it->second;
 
@@ -284,7 +305,7 @@ static HookSite* GetOrCreateHookSiteLocked(void* target, const char* why) {
     if (PatchRegistry::OverlapsRegistered(target, kHookPrologueWindow)) {
         Logger::Error("HookSite: target %p overlaps a registered patch; refusing (%s)",
             target, why ? why : "");
-        if (created) g_hookSites.erase(it);
+        if (created) sites.erase(it);
         return nullptr;
     }
 
@@ -324,7 +345,7 @@ static HookSite* GetOrCreateHookSiteLocked(void* target, const char* why) {
         // 绝不可置 nullptr：recordStale 只证明"入口字节已还原"，不能证明"没有调用者停在 stub 里"。
         // 指向 target = 让在途调用者直接执行原函数（与 RemoveHookSiteRecordLocked 的 b 步同理）。
         site->nextTarget = target;
-        std::lock_guard<std::mutex> captureLock(g_captureMutex);
+        std::lock_guard<std::mutex> captureLock(CaptureMutex());
         site->hasCapture = false;
         site->retiring = false;
         site->captureOuts.clear();
@@ -333,7 +354,7 @@ static HookSite* GetOrCreateHookSiteLocked(void* target, const char* why) {
 
     if (!site->stubCode && !BuildHookHubStub(site, &site->stubCode)) {
         Logger::Error("HookSite: stub build failed target=%p (%s)", target, why ? why : "");
-        if (created) g_hookSites.erase(it);
+        if (created) sites.erase(it);
         return nullptr;
     }
 
@@ -356,7 +377,7 @@ static HookSite* GetOrCreateHookSiteLocked(void* target, const char* why) {
         } else {
             Logger::Error("HookSite: target %p already hooked by another owner; refusing to replace (%s)",
                 target, why ? why : "");
-            if (created) g_hookSites.erase(it);
+            if (created) sites.erase(it);
             else site->poisoned = true;   // 不是我们的记录：别再碰这个地址
             return nullptr;
         }
@@ -364,7 +385,7 @@ static HookSite* GetOrCreateHookSiteLocked(void* target, const char* why) {
     if (status != MH_OK) {
         Logger::Error("HookSite: MH_CreateHook failed target=%p status=%s (%s)",
             target, MH_StatusToString(status), why ? why : "");
-        if (created) g_hookSites.erase(it);
+        if (created) sites.erase(it);
         return nullptr;
     }
     // 保存前导字节副本（供将来 recordStale 判断"同一函数"）。MH_CreateHook 不改入口字节，
@@ -375,20 +396,76 @@ static HookSite* GetOrCreateHookSiteLocked(void* target, const char* why) {
         Logger::Error("HookSite: target %p 前导字节不可读；本次仍建站，但 recordStale 只能 fail-closed (%s)",
             target, why ? why : "");
     }
-    // 先把 stub 的尾跳目标置为新 trampoline，再 Enable：否则 Enable 之后、赋值之前进入
+    // 先把 stub 的尾跳目标置为新 trampoline，再 Enable/Queue：否则 Enable 之后、赋值之前进入
     // stub 的调用会 jmp 到 nullptr。
     site->nextTarget = site->minhookTrampoline;
+    if (g_hookBatchDepth > 0) {
+        if ((status = MH_QueueEnableHook(target)) != MH_OK) {
+            Logger::Error("HookSite: MH_QueueEnableHook failed target=%p status=%s (%s)",
+                target, MH_StatusToString(status), why ? why : "");
+            MH_RemoveHook(target);
+            if (created) sites.erase(it);
+            return nullptr;
+        }
+        PendingBatchTargets().push_back(target);
+        site->hookInstalled = true;
+        Logger::Log("HookSite: queued hub stub target=%p stub=%p trampoline=%p (%s)",
+            target, site->stubCode, site->minhookTrampoline, why ? why : "");
+        return site;
+    }
     if ((status = MH_EnableHook(target)) != MH_OK) {
         Logger::Error("HookSite: MH_EnableHook failed target=%p status=%s (%s)",
             target, MH_StatusToString(status), why ? why : "");
         MH_RemoveHook(target);
-        if (created) g_hookSites.erase(it);
+        if (created) sites.erase(it);
         return nullptr;
     }
     site->hookInstalled = true;
     Logger::Log("HookSite: installed hub stub target=%p stub=%p trampoline=%p (%s)",
         target, site->stubCode, site->minhookTrampoline, why ? why : "");
     return site;
+}
+
+void BeginHookBatch() {
+    lock_guard<mutex> hookLock(Runtime::MinHookMutex());
+    ++g_hookBatchDepth;
+}
+
+void EndHookBatch() {
+    lock_guard<mutex> hookLock(Runtime::MinHookMutex());
+    if (g_hookBatchDepth <= 0) return;
+    --g_hookBatchDepth;
+    if (g_hookBatchDepth > 0) return;
+
+    std::vector<void*> targets;
+    targets.swap(PendingBatchTargets());
+    if (targets.empty()) return;
+
+    const MH_STATUS applied = MH_ApplyQueued();
+    if (applied == MH_OK) {
+        Logger::Log("HookBatch: enabled %zu hook site(s) in a single transaction (skipFreeze=%d)",
+            targets.size(), MH_GetSkipThreadFreeze() ? 1 : 0);
+        return;
+    }
+
+    Logger::Error("HookBatch: MH_ApplyQueued failed (%s) for %zu target(s); falling back per-site",
+        MH_StatusToString(applied), targets.size());
+    auto& sites = HookSites();
+    for (void* target : targets) {
+        const MH_STATUS st = MH_EnableHook(target);
+        if (st == MH_OK || st == MH_ERROR_ENABLED) continue;
+        Logger::Error("HookBatch: fallback MH_EnableHook(%p) failed: %s; removing record",
+            target, MH_StatusToString(st));
+        MH_RemoveHook(target);
+        auto it = sites.find(target);
+        if (it != sites.end()) {
+            it->second.hookInstalled = false;
+            it->second.minhookTrampoline = nullptr;
+            it->second.activeDetour = nullptr;
+            it->second.detourOwner.clear();
+            it->second.nextTarget = target;
+        }
+    }
 }
 
 // ==== InstallLoaderDetourOnSite ====
@@ -436,7 +513,7 @@ bool HookEngine::InstallLoaderDetourOnSite(void* target, void* detour, void** or
 size_t RetireHookSiteDetoursForOwnerLocked(const std::wstring& owner) {
     if (owner.empty()) return 0;
     size_t retired = 0;
-    for (auto& [target, site] : g_hookSites) {
+    for (auto& [target, site] : HookSites()) {
         if (site.activeDetour && site.detourOwner == owner) {
             site.activeDetour = nullptr;
             site.detourOwner.clear();
@@ -457,7 +534,7 @@ bool OverlapsHookPrologueLocked(const void* target, size_t len) {
     const uintptr_t begin = reinterpret_cast<uintptr_t>(target);
     const uintptr_t end = begin + len;
     if (end < begin) return true;   // 地址回绕：按冲突处理
-    for (const auto& [siteTarget, site] : g_hookSites) {
+    for (const auto& [siteTarget, site] : HookSites()) {
         if (!site.hookInstalled) continue;   // 未 Enable 的站点尚未改写前导字节
         const uintptr_t hookBegin = reinterpret_cast<uintptr_t>(siteTarget);
         const uintptr_t hookEnd = hookBegin + kHookPrologueWindow;
@@ -579,12 +656,7 @@ bool RemoveHookSiteRecordLocked(void* target, HookSite& site) {
 // 只有 POD 局部变量（MSVC C2712）；异常在这里被吃掉 —— 没有发生栈展开，调用方的
 // lock_guard 照常析构，因此绝不会因这次写入失败而泄漏 g_captureMutex。
 __declspec(noinline) static bool SafeWritePointer(void* dst, void* value) {
-    __try {
-        *reinterpret_cast<void**>(dst) = value;
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    return SafeProbe::TryWritePtr(dst, value);
 }
 
 // ==== CaptureDispatch ====
@@ -597,7 +669,7 @@ extern "C" void CaptureDispatch(void* regs, uint32_t paramIndex, void* sitePtr) 
     if (!site || !regs) return;
     // paramIndex 只为 stub 的调用约定保留（它直接把站点字段读进 edx）；一律以锁内站点字段为准。
     (void)paramIndex;
-    std::lock_guard<std::mutex> lock(g_captureMutex);
+    std::lock_guard<std::mutex> lock(CaptureMutex());
     if (!site->hasCapture || site->retiring) return;
     const uint32_t index = site->captureParamIndex;
     if (index > 3) return;
@@ -689,7 +761,7 @@ bool RegisterGlobalCaptureCore(void* providerAddress, uint32_t paramIndex, void*
 
     size_t slotCount = 0;
     {
-        lock_guard<std::mutex> captureLock(g_captureMutex);
+        lock_guard<std::mutex> captureLock(CaptureMutex());
         if (site->hasCapture && site->captureParamIndex != paramIndex) {
             Logger::Log("RegisterGlobalCapture: paramIndex conflict provider=%p have=%u want=%u",
                 providerAddress, static_cast<unsigned>(site->captureParamIndex),
@@ -756,8 +828,9 @@ bool UnregisterGlobalCaptureCore(void* providerAddress, void** out, const std::w
     HookSite* site = nullptr;
     {
         lock_guard<std::mutex> hookLock(Runtime::MinHookMutex());
-        auto it = g_hookSites.find(providerAddress);
-        if (it == g_hookSites.end()) {
+        auto& sites = HookSites();
+        auto it = sites.find(providerAddress);
+        if (it == sites.end()) {
             Logger::Log("UnregisterGlobalCapture: no hook site provider=%p owner=%ls",
                 providerAddress, ownerId.c_str());
             return false;
@@ -767,7 +840,7 @@ bool UnregisterGlobalCaptureCore(void* providerAddress, void** out, const std::w
 
     size_t remaining = 0;
     {
-        lock_guard<std::mutex> captureLock(g_captureMutex);
+        lock_guard<std::mutex> captureLock(CaptureMutex());
         auto& outs = site->captureOuts;
         const size_t before = outs.size();
         outs.erase(std::remove_if(outs.begin(), outs.end(),
@@ -842,9 +915,9 @@ void CleanupAllCaptureSites() {
         // 站点表结构由 MinHook 站点锁保护；capture 字段是它内层的派发侧数据。
         // 锁序恒为 MinHook -> capture，与注册路径一致，不成环。
         lock_guard<mutex> hookLock(Runtime::MinHookMutex());
-        lock_guard<mutex> lock(g_captureMutex);
+        lock_guard<mutex> lock(CaptureMutex());
         const HookImageId gcImage = ImageAddress::LoadedGameCore();
-        for (auto& entry : g_hookSites) {
+        for (auto& entry : HookSites()) {
             HookSite& site = entry.second;
             if (!site.hasCapture && site.captureOuts.empty()) continue;
             if (!ImageAddress::Contains(gcImage, entry.first)) {
@@ -872,8 +945,8 @@ void CleanupCaptureSitesForOwner(const std::wstring& owner) {
     {
         // 同 CleanupAllCaptureSites：先站点锁再 capture 锁（MinHook -> capture）。
         lock_guard<mutex> hookLock(Runtime::MinHookMutex());
-        lock_guard<mutex> lock(g_captureMutex);
-        for (auto& entry : g_hookSites) {
+        lock_guard<mutex> lock(CaptureMutex());
+        for (auto& entry : HookSites()) {
             HookSite& site = entry.second;
             if (site.captureOuts.empty()) continue;
             const size_t oldSize = site.captureOuts.size();
@@ -913,7 +986,7 @@ void DisableGameCoreDomainSites() {
     size_t readable = 0;
     size_t unreadable = 0;
     size_t queued = 0;
-    for (auto& [target, site] : g_hookSites) {
+    for (auto& [target, site] : HookSites()) {
         if (!site.hookInstalled) continue;
         if (!ImageAddress::Contains(gcId, target) && !PluginDomain::TargetInTearingDownGameCore(target)) {
             continue;
@@ -981,7 +1054,8 @@ void RemoveGameCoreDomainSiteRecords(
     size_t stale = 0;
     {
         lock_guard<mutex> hookLock(Runtime::MinHookMutex());
-        for (auto it = g_hookSites.begin(); it != g_hookSites.end(); ) {
+        auto& sites = HookSites();
+        for (auto it = sites.begin(); it != sites.end(); ) {
             if (!it->second.hookInstalled || !PluginDomain::TargetInTearingDownGameCore(it->first)) {
                 ++it;
                 continue;
@@ -1003,7 +1077,7 @@ void RemoveGameCoreDomainSiteRecords(
                 site.nextTarget = it->first;
                 {
                     // 锁序恒为 MinHook -> capture（本循环外层已持 MinHook 锁）。
-                    lock_guard<mutex> captureLock(g_captureMutex);
+                    lock_guard<mutex> captureLock(CaptureMutex());
                     site.hasCapture = false;
                     site.retiring = false;
                     site.captureOuts.clear();

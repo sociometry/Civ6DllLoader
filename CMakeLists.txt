@@ -7,7 +7,12 @@ set(CMAKE_C_STANDARD 11)
 
 # Common cross-compile flags for Windows x64 DLLs with real SEH support
 set(CIV6_COMMON_FLAGS
-    -O2
+    -O3
+    -msse4.2
+    -mpopcnt
+    -mbmi
+    -mbmi2
+    -mlzcnt
     -ffunction-sections
     -fdata-sections
     -DNDEBUG
@@ -50,7 +55,7 @@ file(GLOB ASMJIT_X86_SRCS "third_party/asmjit_src/asmjit/x86/*.cpp")
 add_library(asmjit STATIC ${ASMJIT_CORE_SRCS} ${ASMJIT_SUPPORT_SRCS} ${ASMJIT_X86_SRCS})
 target_include_directories(asmjit PUBLIC third_party/asmjit_src)
 target_compile_definitions(asmjit PUBLIC ASMJIT_STATIC ASMJIT_NO_AARCH64)
-target_compile_options(asmjit PRIVATE -O2 -DNDEBUG -DWIN32_LEAN_AND_MEAN -Wno-everything)
+target_compile_options(asmjit PRIVATE -O3 -msse4.2 -mpopcnt -mbmi -mbmi2 -mlzcnt -DNDEBUG -DWIN32_LEAN_AND_MEAN -Wno-everything)
 
 # 2. HDE64 + MinHook (built from C source for MinGW/Clang)
 add_library(minhook STATIC
@@ -60,17 +65,17 @@ add_library(minhook STATIC
     third_party/minhook/hook.c
 )
 target_include_directories(minhook PUBLIC DllLoaderRuntime third_party/hde third_party/minhook)
-target_compile_options(minhook PRIVATE -O2 -DNDEBUG -DWIN32_LEAN_AND_MEAN -Wno-everything)
+target_compile_options(minhook PRIVATE -O3 -msse4.2 -mpopcnt -mbmi -mbmi2 -mlzcnt -DNDEBUG -DWIN32_LEAN_AND_MEAN -Wno-everything)
 
 # 3. SQLite3 (amalgamation)
 add_library(sqlite3_bundled STATIC third_party/sqlite/sqlite3.c)
 target_include_directories(sqlite3_bundled PUBLIC third_party/sqlite)
-target_compile_options(sqlite3_bundled PRIVATE -O2 -DNDEBUG -DWIN32_LEAN_AND_MEAN -DSQLITE_OMIT_SEH -Wno-everything)
+target_compile_options(sqlite3_bundled PRIVATE -O3 -msse4.2 -mpopcnt -mbmi -mbmi2 -mlzcnt -DNDEBUG -DWIN32_LEAN_AND_MEAN -DSQLITE_OMIT_SEH -Wno-everything)
 
 # 4. LZMA decoder
 add_library(lzma_dec STATIC third_party/lzma/LzmaDec.c)
 target_include_directories(lzma_dec PUBLIC third_party/lzma)
-target_compile_options(lzma_dec PRIVATE -O2 -DNDEBUG -Wno-everything)
+target_compile_options(lzma_dec PRIVATE -O3 -msse4.2 -mpopcnt -mbmi -mbmi2 -mlzcnt -DNDEBUG -Wno-everything)
 
 # ---------------- Sidecar.rc compiled via windres ----------------
 set(SIDECAR_RC_SRC "${CMAKE_CURRENT_SOURCE_DIR}/DllLoaderRuntime/Sidecar.rc")
@@ -108,6 +113,7 @@ set(RUNTIME_SRCS
     DllLoaderRuntime/LoaderHooks.cpp
     DllLoaderRuntime/CrashCallStack.cpp
     DllLoaderRuntime/PatchRegistry.cpp
+    DllLoaderRuntime/SafeProbe.cpp
     DllLoaderRuntime/PluginBoundary.cpp
     DllLoaderRuntime/PluginInFlight.cpp
     DllLoaderRuntime/UiInject.cpp
@@ -138,7 +144,7 @@ set(RUNTIME_SRCS
 add_library(Civ6DllLoaderRuntime SHARED
     ${RUNTIME_SRCS}
     "${SIDECAR_RES_OBJ}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/DllLoaderRuntime/ProxyExports.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/DllLoaderRuntime/RuntimeExports.def"
 )
 set_target_properties(Civ6DllLoaderRuntime PROPERTIES
     PREFIX ""
@@ -164,8 +170,8 @@ target_compile_options(Civ6DllLoaderRuntime PRIVATE
     $<$<COMPILE_LANGUAGE:C>:${CIV6_COMMON_FLAGS}>
 )
 set_source_files_properties(
-    DllLoaderRuntime/PluginBoundary.cpp
-    PROPERTIES COMPILE_OPTIONS "-Xclang;-fasync-exceptions"
+    DllLoaderRuntime/SafeProbe.cpp
+    PROPERTIES COMPILE_OPTIONS "-fno-exceptions;-Xclang;-fasync-exceptions"
 )
 
 target_link_options(Civ6DllLoaderRuntime PRIVATE ${CIV6_LINK_FLAGS})
@@ -224,3 +230,45 @@ target_link_libraries(Civ6DllLoaderShell PRIVATE
     ole32
     pthread
 )
+
+# ---------------- Target 3: Thin pure-C winmm.dll proxy ----------------
+set(WINMM_PROXY_RC_SRC "${CMAKE_CURRENT_SOURCE_DIR}/WinmmProxy/WinmmProxy.rc")
+set(WINMM_PROXY_RES_OBJ "${CMAKE_CURRENT_BINARY_DIR}/WinmmProxy.res.o")
+add_custom_command(
+    OUTPUT "${WINMM_PROXY_RES_OBJ}"
+    COMMAND ${CMAKE_RC_COMPILER}
+        -I "${CMAKE_CURRENT_SOURCE_DIR}/WinmmProxy"
+        -I "${CMAKE_CURRENT_SOURCE_DIR}/common"
+        -O coff
+        -i "${WINMM_PROXY_RC_SRC}"
+        -o "${WINMM_PROXY_RES_OBJ}"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/WinmmProxy"
+    DEPENDS
+        "${WINMM_PROXY_RC_SRC}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/common/LoaderVersion.h"
+    COMMENT "Compiling WinmmProxy.rc (RCDATA 105 version stamp)"
+)
+
+add_library(Civ6WinmmProxy SHARED
+    WinmmProxy/WinmmProxy.c
+    WinmmProxy/EntryTrampoline.S
+    DllLoaderRuntime/ProxyThunks.S
+    "${WINMM_PROXY_RES_OBJ}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/DllLoaderRuntime/ProxyExports.def"
+)
+set_target_properties(Civ6WinmmProxy PROPERTIES
+    PREFIX ""
+    OUTPUT_NAME "winmm"
+    SUFFIX ".dll"
+)
+target_compile_options(Civ6WinmmProxy PRIVATE
+    $<$<COMPILE_LANGUAGE:C>:-O2 -fno-builtin -fno-stack-protector -Wall -Wextra>
+)
+target_link_options(Civ6WinmmProxy PRIVATE
+    -nostdlib
+    -Wl,-e,DllMain
+    -Wl,--enable-stdcall-fixup
+    -Wl,--gc-sections
+    -Wl,-s
+)
+target_link_libraries(Civ6WinmmProxy PRIVATE kernel32)

@@ -98,6 +98,19 @@ bool OverlapsHookPrologueLocked(const void* target, size_t len);
 // 调用方须持 Runtime::MinHookMutex()。
 bool RemoveHookSiteRecordLocked(void* target, HookSite& site);
 
+// Batch hook activation: queues MH_QueueEnableHook inside GetOrCreateHookSiteLocked
+// and flushes all queued hooks in a single MH_ApplyQueued() transaction when the
+// outermost scope exits, eliminating per-hook SuspendThread storms under Wine/Proton.
+void BeginHookBatch();
+void EndHookBatch();
+
+struct HookBatchScope {
+    HookBatchScope() { BeginHookBatch(); }
+    ~HookBatchScope() { EndHookBatch(); }
+    HookBatchScope(const HookBatchScope&) = delete;
+    HookBatchScope& operator=(const HookBatchScope&) = delete;
+};
+
 // ---------------- 插件 ABI 入口 ----------------
 // 母体的 g_hookApi 初始化表取它们地址（阶段 6 归门面），故不能是 static。
 // 它们是插件可见的入口：先过 PluginDomain 的域门与归属校验，再落到 Core。

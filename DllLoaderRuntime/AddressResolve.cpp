@@ -13,6 +13,7 @@
 #include "PluginBoundary.h"
 #include "PluginDomain.h"
 #include "Runtime.h"
+#include "SafeProbe.h"
 #include "../common/Logger.h"
 
 // 从 Civ6DLLHookLoaderAPI.cpp 拆出（阶段 1；阶段 6 补入 5 个 *Impl）。
@@ -729,13 +730,11 @@ bool CalleeMatches(const uint8_t* text, size_t textSize, uintptr_t textVa,
 
 // 读 [vtable + index*8] 的槽函数指针。本函数无 C++ 对象（无展开要求），可用 SEH 兜底。
 static void* ReadVTableSlotSafe(void* vtable, uint32_t index) {
+    if (!vtable) return nullptr;
     void* slotFunc = nullptr;
-    __try {
-        slotFunc = *reinterpret_cast<void**>(
-            reinterpret_cast<uintptr_t>(vtable) + static_cast<uintptr_t>(index) * 8);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return nullptr;
-    }
+    const void* slotAddr = reinterpret_cast<const void*>(
+        reinterpret_cast<uintptr_t>(vtable) + static_cast<uintptr_t>(index) * 8);
+    if (!SafeProbe::TryReadPtr(slotAddr, &slotFunc)) return nullptr;
     return slotFunc;
 }
 

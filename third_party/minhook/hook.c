@@ -38,6 +38,7 @@ typedef struct _FROZEN_THREADS {
 } FROZEN_THREADS, *PFROZEN_THREADS;
 
 static volatile LONG g_isLocked = FALSE;
+static volatile LONG g_skipThreadFreeze = FALSE;
 static HANDLE        g_hHeap    = NULL;
 
 static struct {
@@ -202,6 +203,10 @@ static MH_STATUS Freeze(PFROZEN_THREADS pThreads, UINT pos, UINT action) {
     pThreads->pItems   = NULL;
     pThreads->capacity = 0;
     pThreads->size     = 0;
+
+    if (InterlockedCompareExchange(&g_skipThreadFreeze, 0, 0) != FALSE) {
+        return MH_OK;
+    }
 
     if (!EnumerateThreads(pThreads)) {
         status = MH_ERROR_MEMORY_ALLOC;
@@ -558,6 +563,14 @@ MH_STATUS WINAPI MH_CreateHookApiEx(
 MH_STATUS WINAPI MH_CreateHookApi(
     LPCWSTR pszModule, LPCSTR pszProcName, LPVOID pDetour, LPVOID* ppOriginal) {
     return MH_CreateHookApiEx(pszModule, pszProcName, pDetour, ppOriginal, NULL);
+}
+
+VOID WINAPI MH_SetSkipThreadFreeze(BOOL skip) {
+    InterlockedExchange(&g_skipThreadFreeze, skip ? TRUE : FALSE);
+}
+
+BOOL WINAPI MH_GetSkipThreadFreeze(VOID) {
+    return InterlockedCompareExchange(&g_skipThreadFreeze, 0, 0) != FALSE;
 }
 
 const char* WINAPI MH_StatusToString(MH_STATUS status) {

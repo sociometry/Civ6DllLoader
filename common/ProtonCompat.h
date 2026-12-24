@@ -25,6 +25,18 @@ inline bool PopupsSuppressed() {
     return n > 0 && (buf[0] == L'1' || buf[0] == L't' || buf[0] == L'T' || buf[0] == L'y' || buf[0] == L'Y');
 }
 
+// Under Wine/Proton (especially fullscreen Wayland/Gamescope), modal Win32 MessageBoxW dialogs
+// launched before the game window exists frequently hang invisible behind the compositor.
+inline bool SuppressModalPopups() {
+    return IsWine() || PopupsSuppressed();
+}
+
+inline bool EnvFlagEnabled(const wchar_t* name) {
+    wchar_t buf[16]{};
+    const DWORD n = GetEnvironmentVariableW(name, buf, static_cast<DWORD>(sizeof(buf) / sizeof(buf[0])));
+    return n > 0 && (buf[0] == L'1' || buf[0] == L't' || buf[0] == L'T' || buf[0] == L'y' || buf[0] == L'Y');
+}
+
 // Convert a POSIX path (e.g. "/home/user/.local/share/Steam" from Linux libraryfolders.vdf
 // or STEAM_COMPAT_CLIENT_INSTALL_PATH) into a Wine DOS path (e.g. "Z:\\home\\user\\...").
 // Leaves existing Windows drive/UNC paths untouched.

@@ -254,17 +254,18 @@ static_assert(sizeof(CacheLeaf) == 9, "CacheLeaf must be 9 bytes");
 static_assert(sizeof(CacheHeader) == 40, "CacheHeader must be 40 bytes");
 static_assert(sizeof(RUNTIME_FUNCTION) == 12, "RUNTIME_FUNCTION must be 12 bytes on x64");
 
-// 符号表运行时形态（紧凑扁平：名字/字符串引用均存于上下文连续 arena，避免 20 万+ 次小堆分配）
+// 符号表运行时形态（紧凑扁平：名字/字符串引用/vtable槽位均存于上下文连续 arena，避免 20 万+ 次小堆分配）
 struct Symbol {
     uint32_t demangledOff = 0;       // nameArena 偏移（0 = 空串）
     uint32_t mangledOff = 0;         // nameArena 偏移（0 = 空串）
     uint32_t old_rva = 0;
     uint32_t strRefOff = 0;          // strRefData 起始下标
     uint32_t strRefCount = 0;        // 该函数引用的字符串条数
+    uint32_t slotOff = 0;            // vtableSlots 起始下标
+    uint16_t slotCount = 0;          // kind==1 时的槽位数
     uint8_t kind = 0;                // 0=Function，1=vtable
-    uint64_t normHeadHash = 0;
-    std::vector<VtableSlot> slots;   // kind==1 时的槽位（仅约 2% 符号使用）
 };
+static_assert(sizeof(Symbol) == 28, "Symbol must be 28 bytes");
 
 inline const char* ArenaCStr(const std::vector<char>& arena, uint32_t off) {
     return (off != 0 && off < arena.size()) ? (arena.data() + off) : "";
@@ -288,6 +289,7 @@ uint64_t ComputeTableFingerprint(const std::vector<PdataSig>& table);
 
 std::vector<PdataSig> g_oldPdata;                 // old 签名表（按 begin_rva 升序）
 std::vector<Symbol> g_symbols;                    // 符号表
+std::vector<VtableSlot> g_vtableSlots;            // vtable 槽位连续 arena
 std::vector<char> g_nameArena;                    // 符号名字连续 arena（index 0 为 '\0'）
 std::vector<char> g_stringArena;                  // 字符串池连续 arena
 std::vector<uint32_t> g_stringOffsets;            // 每条字符串在 stringArena 的起始偏移
@@ -403,6 +405,7 @@ struct ContextState {
     uint32_t baseTimeDateStamp = 0;
     std::vector<PdataSig> oldPdata;
     std::vector<Symbol> symbols;
+    std::vector<VtableSlot> vtableSlots;
     std::vector<char> nameArena;        // 符号名连续 arena
     std::vector<char> stringArena;      // 字符串池连续 arena
     std::vector<uint32_t> stringOffsets;// 字符串池偏移表
@@ -649,17 +652,19 @@ bool ParseModuleData(const uint8_t* data, size_t size, const ModuleDesc& m, cons
     }
     std::vector<Symbol> symbols;
     symbols.reserve(m.symbolCount);
+    std::vector<VtableSlot> vtableSlots;
+    if (m.vtableSlotCount > 0) vtableSlots.reserve(m.vtableSlotCount);
     NameIndex byDemangled;
     NameIndex byMangled;
     byDemangled.reserve(m.symbolCount);
     byMangled.reserve(m.symbolCount);
     std::unordered_map<uint32_t, uint64_t> headHashByRva;
-    // ---- 字符串池 + 每符号 strRefs（扁平 arena，零 std::string 堆分配）----
+    // ---- 字符串池 + 每符号 strRefs（扁平 arena，零 std::string 堆分配；恒等快路径跳过）----
     std::vector<char> stringArena;
     std::vector<uint32_t> stringOffsets;
     std::vector<uint32_t> strRefData;
     size_t strRefCursor = 0;
-    const bool haveStrings = (m.stringTableOffset != 0 && m.stringCount != 0 &&
+    const bool haveStrings = (!identicalFastPath && m.stringTableOffset != 0 && m.stringCount != 0 &&
         m.strRefOffset > m.stringTableOffset + 4 && m.strRefOffset <= size &&
         m.stringCount <= kMaxStrings);
     if (haveStrings) {
@@ -693,7 +698,6 @@ bool ParseModuleData(const uint8_t* data, size_t size, const ModuleDesc& m, cons
         Symbol sym;
         sym.old_rva = se.old_rva;
         sym.kind = se.kind;
-        sym.normHeadHash = se.normHeadHash;
 
         const auto readNameOff = [&](uint32_t off) -> uint32_t {
             if (off == 0 || off >= m.heapSize) return 0;
@@ -721,17 +725,18 @@ bool ParseModuleData(const uint8_t* data, size_t size, const ModuleDesc& m, cons
                     slotCursor, slotCount, m.vtableSlotCount);
                 return false;
             }
-            sym.slots.reserve(slotCount);
+            sym.slotOff = static_cast<uint32_t>(vtableSlots.size());
+            sym.slotCount = static_cast<uint16_t>(slotCount);
             for (uint32_t s = 0; s < slotCount; ++s) {
                 VtableSlot vs{};
                 std::memcpy(&vs, data + m.vtableOffset +
                     static_cast<uint64_t>(slotCursor + s) * sizeof(VtableSlot), sizeof(vs));
-                sym.slots.push_back(vs);
+                vtableSlots.push_back(vs);
             }
             slotCursor += slotCount;
             ++vtableSymbols;
-        } else if (!identicalFastPath && sym.kind == 0 && sym.normHeadHash != 0 && sym.old_rva != 0) {
-            headHashByRva.emplace(sym.old_rva, sym.normHeadHash);
+        } else if (!identicalFastPath && sym.kind == 0 && se.normHeadHash != 0 && sym.old_rva != 0) {
+            headHashByRva.emplace(sym.old_rva, se.normHeadHash);
         }
 
         // Function 符号读函数体 AOB（bodySize + body + mask）
@@ -858,6 +863,7 @@ bool ParseModuleData(const uint8_t* data, size_t size, const ModuleDesc& m, cons
     g_oldPdata = std::move(oldPdata);
     g_oldFingerprint = ComputeTableFingerprint(g_oldPdata);
     g_symbols = std::move(symbols);
+    g_vtableSlots = std::move(vtableSlots);
     g_nameArena = std::move(nameArena);
     g_byDemangled = std::move(byDemangled);
     g_byMangled = std::move(byMangled);
@@ -890,6 +896,7 @@ bool ParseModuleToContext(const uint8_t* data, size_t size, const ModuleDesc& m,
         ctx.baseTimeDateStamp = g_baseTimeDateStamp;
         ctx.oldPdata = std::move(g_oldPdata);
         ctx.symbols = std::move(g_symbols);
+        ctx.vtableSlots = std::move(g_vtableSlots);
         ctx.nameArena = std::move(g_nameArena);
         ctx.byDemangled = std::move(g_byDemangled);
         ctx.byMangled = std::move(g_byMangled);
@@ -3492,6 +3499,7 @@ void ResetAllParsedState() {
     g_contexts.clear();
     g_oldPdata.clear();
     g_symbols.clear();
+    g_vtableSlots.clear();
     g_nameArena.clear();
     g_stringArena.clear();
     g_stringOffsets.clear();
@@ -3517,6 +3525,7 @@ void ClearTempGlobals() {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_oldPdata.clear();
     g_symbols.clear();
+    g_vtableSlots.clear();
     g_nameArena.clear();
     g_stringArena.clear();
     g_stringOffsets.clear();
@@ -3685,10 +3694,12 @@ static bool BuildNewTableImpl(uint32_t imageId, const uint8_t* imageBase,
         oldTable = g_oldPdata;
         headHashByRva = g_headHashByRva;
         for (const Symbol& sym : g_symbols) {
-            if (sym.kind == 1 && !sym.slots.empty()) {
+            if (sym.kind == 1 && sym.slotCount != 0 &&
+                static_cast<size_t>(sym.slotOff) + sym.slotCount <= g_vtableSlots.size()) {
                 VtableInfo vi;
                 vi.old_rva = sym.old_rva;
-                vi.slots = sym.slots;
+                vi.slots.assign(g_vtableSlots.begin() + sym.slotOff,
+                    g_vtableSlots.begin() + sym.slotOff + sym.slotCount);
                 vtables.push_back(std::move(vi));
             }
         }
@@ -4376,6 +4387,7 @@ static void RestoreContextFromGlobals(uint32_t imageId) {
         ContextState& ctx = it->second;
         ctx.oldPdata = std::move(g_oldPdata);
         ctx.symbols = std::move(g_symbols);
+        ctx.vtableSlots = std::move(g_vtableSlots);
         ctx.nameArena = std::move(g_nameArena);
         ctx.byDemangled = std::move(g_byDemangled);
         ctx.byMangled = std::move(g_byMangled);
@@ -4455,6 +4467,7 @@ static bool BuildNewTableFromBase(uint32_t imageId, const uint8_t* imageBase, bo
         // 上下文 -> 构建用 globals（move，构建完再搬回）
         g_oldPdata = std::move(ctx.oldPdata);
         g_symbols = std::move(ctx.symbols);
+        g_vtableSlots = std::move(ctx.vtableSlots);
         g_byDemangled = std::move(ctx.byDemangled);
         g_byMangled = std::move(ctx.byMangled);
         g_headHashByRva = std::move(ctx.headHashByRva);
@@ -4635,12 +4648,18 @@ void CompactAfterInit(uint32_t activeExeImageId) {
         if (!ctx.tableReady) continue;
         freedAobBytes += ctx.aobData.capacity()
                        + ctx.viceData.capacity() * sizeof(uint32_t)
-                       + ctx.aobOrder.capacity() * sizeof(uint32_t);
+                       + ctx.aobOrder.capacity() * sizeof(uint32_t)
+                       + ctx.stringArena.capacity()
+                       + ctx.stringOffsets.capacity() * sizeof(uint32_t)
+                       + ctx.strRefData.capacity() * sizeof(uint32_t);
         std::vector<uint8_t>().swap(ctx.aobData);
         std::unordered_map<uint32_t, AobInfo>().swap(ctx.aobByRva);
         std::vector<uint32_t>().swap(ctx.viceData);
         std::vector<uint32_t>().swap(ctx.aobOrder);
         std::unordered_map<uint32_t, uint64_t>().swap(ctx.headHashByRva);
+        std::vector<char>().swap(ctx.stringArena);
+        std::vector<uint32_t>().swap(ctx.stringOffsets);
+        std::vector<uint32_t>().swap(ctx.strRefData);
         ctx.newBase = 0;
         if (ctx.identical) {
             // 恒等构建下 CorrectRvaLocked 直接返回 oldRva，不再查 pdata/map/flatMap
@@ -4658,6 +4677,7 @@ void CompactAfterInit(uint32_t activeExeImageId) {
     // 同时清掉全局暂存容器容量
     std::vector<PdataSig>().swap(g_oldPdata);
     std::vector<Symbol>().swap(g_symbols);
+    std::vector<VtableSlot>().swap(g_vtableSlots);
     std::vector<char>().swap(g_nameArena);
     std::vector<char>().swap(g_stringArena);
     std::vector<uint32_t>().swap(g_stringOffsets);
@@ -4805,11 +4825,11 @@ bool CorrectVTableByName(uint32_t imageId, const char* name, uint32_t& outRva, u
     }
     if (symIdx == SIZE_MAX || symIdx >= ctx.symbols.size()) return false;
     const Symbol& sym = ctx.symbols[symIdx];
-    if (sym.kind != 1 || sym.slots.empty()) return false;  // 非 vtable
+    if (sym.kind != 1 || sym.slotCount == 0) return false;  // 非 vtable
     const uintptr_t corrected = CorrectRvaLocked(ctx, sym.old_rva);
     if (corrected == 0) return false;
     outRva = static_cast<uint32_t>(corrected);
-    outSlotCount = static_cast<uint32_t>(sym.slots.size());
+    outSlotCount = static_cast<uint32_t>(sym.slotCount);
     return true;
 }
 

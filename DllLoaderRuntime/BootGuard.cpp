@@ -3,6 +3,7 @@
 
 #include "../common/LoaderProtocol.h"
 #include "../common/Logger.h"
+#include "../common/ProtonCompat.h"
 #include "ConfigIni.h"
 #include "LoaderCore.h"
 #include "LoaderUsage.h"
@@ -120,6 +121,10 @@ void AppendReport(const wchar_t* fmt, ...) {
 constexpr wchar_t kDialogTitle[] = L"Civ6 DLL Loader — 启动崩溃检测";
 
 bool AskDisableGlobal(int streak) {
+    if (ProtonCompat::SuppressModalPopups()) {
+        AppendReport(L"Wine/Proton 或 CIV6_NO_POPUPS 下跳过禁用 Global 弹窗 (streak=%d)", streak);
+        return false;
+    }
     wchar_t msg[1400]{};
     swprintf_s(msg,
         L"★ 检测到连续 %d 次启动崩溃 ★\n\n"
@@ -138,6 +143,10 @@ bool AskDisableGlobal(int streak) {
 }
 
 bool AskUninstall(int streak) {
+    if (ProtonCompat::SuppressModalPopups()) {
+        AppendReport(L"Wine/Proton 或 CIV6_NO_POPUPS 下跳过卸载弹窗 (streak=%d)", streak);
+        return false;
+    }
     wchar_t msg[1400]{};
     swprintf_s(msg,
         L"★ 检测到连续 %d 次启动崩溃 ★\n\n"
@@ -205,7 +214,7 @@ void BootGuard::Begin() {
             kStreakUninstall, globalEnabled ? L"启用" : L"禁用");
         if (AskUninstall(streak)) {
             DWORD err = 0;
-            if (LoaderUsage::UninstallSelf(LoaderCore::RuntimeModuleHandle(), err)) {
+            if (LoaderUsage::UninstallSelf(LoaderCore::ProxyModuleHandle(), err)) {
                 AppendReport(L"用户选择卸载：已改名，下次启动不再加载");
                 WriteState(path, kPhaseReady, 0);   // 已卸载，计数不必再攒
             } else {
