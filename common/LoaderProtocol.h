@@ -10,6 +10,15 @@
     ((((uint32_t)(major)) << 16) | (((uint32_t)(minor)) << 8) | ((uint32_t)(patch)))
 
 #define CIV6_DLL_LOADER_RUNTIME_FILENAMEW L"Civ6DllLoader.runtime.dll"
+#define CIV6_DLL_LOADER_RUNTIME_OLD_FILENAMEW L"Civ6DllLoader.runtime_Old.dll"
+#define CIV6_DLL_LOADER_RUNTIME_TMP_FILENAMEW L"Civ6DllLoader.runtime.tmp"
+
+// Split-proxy Workshop package filename (sits next to Civ6DllLoader.runtime.dll inside a
+// mod's Binaries/Win64/ so it never collides with winmm.dll DLL search order).
+// When present with matching RCDATA 105 version, ShellBootstrap & LoaderUpdate install
+// both Civ6DllLoader.runtime.dll -> <exeDir>\Civ6DllLoader.runtime.dll and
+// Civ6DllLoader.proxy.dll -> <exeDir>\winmm.dll.
+#define CIV6_DLL_LOADER_PROXY_PACKAGE_FILENAMEW L"Civ6DllLoader.proxy.dll"
 
 // ---- 代理文件名（安装目标 = 游戏 exe 目录里的这个名字）----
 //

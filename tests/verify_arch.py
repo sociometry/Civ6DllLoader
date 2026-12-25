@@ -8,14 +8,83 @@ Verifies compiled objects and PE binaries directly via llvm-readobj / PE parsing
 """
 
 from __future__ import annotations
+import argparse
 import pathlib
 import re
+import struct
 import subprocess
 import sys
 
-ROOT = pathlib.Path(__file__).resolve().parents[2]
+LOADER_DIR = pathlib.Path(__file__).resolve().parents[1]
+ROOT = LOADER_DIR.parent
 BUILD_LOADER = ROOT / "build/Civ6DllLoader"
 OBJ_DIR = BUILD_LOADER / "CMakeFiles/Civ6DllLoaderRuntime.dir/DllLoaderRuntime"
+
+
+def read_rcdata105_version(dll_path: pathlib.Path) -> tuple[int, int, int] | None:
+    """Parse RCDATA 105 (magic 0x54523643, format 1, major/minor/patch) directly from PE bytes."""
+    data = dll_path.read_bytes()
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        return None
+    pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+    if pe_off + 24 > len(data) or data[pe_off:pe_off + 4] != b"PE\0\0":
+        return None
+    num_sec = struct.unpack_from("<H", data, pe_off + 6)[0]
+    opt_sz = struct.unpack_from("<H", data, pe_off + 20)[0]
+    sec_off = pe_off + 24 + opt_sz
+    rsrc_sec = None
+    for i in range(num_sec):
+        off = sec_off + i * 40
+        name = data[off:off + 8].rstrip(b"\0")
+        if name == b".rsrc":
+            vsize, rva, raw_sz, raw_off = struct.unpack_from("<IIII", data, off + 8)
+            rsrc_sec = (rva, raw_off, raw_sz)
+            break
+    if not rsrc_sec:
+        return None
+    rsrc_rva, rsrc_raw, rsrc_sz = rsrc_sec
+    rsrc = data[rsrc_raw:rsrc_raw + rsrc_sz]
+
+    def find_entry(dir_off: int, target_id: int) -> tuple[bool, int] | None:
+        if dir_off + 16 > len(rsrc):
+            return None
+        n_named, n_id = struct.unpack_from("<HH", rsrc, dir_off + 12)
+        base = dir_off + 16 + n_named * 8
+        for i in range(n_id):
+            e_off = base + i * 8
+            if e_off + 8 > len(rsrc):
+                break
+            eid, val = struct.unpack_from("<II", rsrc, e_off)
+            if eid == target_id:
+                return (bool(val & 0x80000000), val & 0x7FFFFFFF)
+        return None
+
+    # RT_RCDATA (10) -> ID 105 -> first language entry
+    rc_dir = find_entry(0, 10)
+    if not rc_dir or not rc_dir[0]:
+        return None
+    id_dir = find_entry(rc_dir[1], 105)
+    if not id_dir or not id_dir[0]:
+        return None
+    lang_off = id_dir[1]
+    if lang_off + 24 > len(rsrc):
+        return None
+    n_named, n_id = struct.unpack_from("<HH", rsrc, lang_off + 12)
+    if n_named + n_id == 0:
+        return None
+    _, data_entry_off = struct.unpack_from("<II", rsrc, lang_off + 16)
+    if data_entry_off & 0x80000000:
+        return None
+    data_rva, data_sz = struct.unpack_from("<II", rsrc, data_entry_off)
+    if data_sz != 12:
+        return None
+    payload_off = data_rva - rsrc_rva
+    if payload_off < 0 or payload_off + 12 > len(rsrc):
+        return None
+    magic, fmt, major, minor, patch = struct.unpack_from("<IHHHH", rsrc, payload_off)
+    if magic != 0x54523643 or fmt != 1:
+        return None
+    return (major, minor, patch)
 
 
 def run_readobj(args: list[str], target: pathlib.Path) -> str:
@@ -72,7 +141,7 @@ def check_step2_veh_jit_popups() -> None:
     assert "SetUnhandledExceptionFilter" in crash_syms, (
         "CrashCallStack.cpp.obj missing SetUnhandledExceptionFilter"
     )
-    crash_src = (ROOT / "Civ6DllLoader/DllLoaderRuntime/CrashCallStack.cpp").read_text(encoding="utf-8")
+    crash_src = (LOADER_DIR / "DllLoaderRuntime/CrashCallStack.cpp").read_text(encoding="utf-8")
     assert 'EnvFlagEnabled(L"CIV6_ENABLE_VEH")' in crash_src, (
         "AddVectoredExceptionHandler must be gated behind CIV6_ENABLE_VEH"
     )
@@ -80,11 +149,11 @@ def check_step2_veh_jit_popups() -> None:
 
     # 3) Modal MessageBoxW calls gated under Wine/Proton
     for rel in (
-        "Civ6DllLoader/DllLoaderRuntime/BootGuard.cpp",
-        "Civ6DllLoader/DllLoaderRuntime/LoaderUpdate.cpp",
-        "Civ6DllLoader/DllLoader/ShellBootstrap.cpp",
+        "DllLoaderRuntime/BootGuard.cpp",
+        "DllLoaderRuntime/LoaderUpdate.cpp",
+        "DllLoader/ShellBootstrap.cpp",
     ):
-        txt = (ROOT / rel).read_text(encoding="utf-8")
+        txt = (LOADER_DIR / rel).read_text(encoding="utf-8")
         assert "SuppressModalPopups()" in txt, f"{rel} must gate modal MessageBoxW with SuppressModalPopups()"
     print("PASS  [Step 2c] Modal MessageBoxW calls gated under Wine/Proton in BootGuard/LoaderUpdate/ShellBootstrap")
 
@@ -102,11 +171,11 @@ def check_step3_minhook_batching() -> None:
         assert sym in hook_syms, f"HookEngine.cpp.obj missing {sym}"
 
     for rel in (
-        "Civ6DllLoader/DllLoaderRuntime/RuntimeEntry.cpp",
-        "Civ6DllLoader/DllLoaderRuntime/LoaderHooks.cpp",
-        "Civ6DllLoader/DllLoaderRuntime/PluginRegistry.cpp",
+        "DllLoaderRuntime/RuntimeEntry.cpp",
+        "DllLoaderRuntime/LoaderHooks.cpp",
+        "DllLoaderRuntime/PluginRegistry.cpp",
     ):
-        txt = (ROOT / rel).read_text(encoding="utf-8")
+        txt = (LOADER_DIR / rel).read_text(encoding="utf-8")
         assert "HookBatchScope" in txt, f"{rel} missing HookBatchScope"
     print("PASS  [Step 3] MinHook skip-freeze toggle & HookEngine::HookBatchScope verified across Stage A/B")
 
@@ -151,12 +220,7 @@ def check_step4_thin_winmm_proxy() -> None:
     )
 
     # 5) RCDATA 105 version stamp present and valid (1.5.5)
-    sys.path.insert(0, str(ROOT))
-    import importlib.util
-    spec = importlib.util.spec_from_file_location("civ6_proton", ROOT / "civ6-proton.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    ver = mod.is_civ6_dll_loader(proxy_dll)
+    ver = read_rcdata105_version(proxy_dll)
     assert ver == (1, 5, 5), f"Unexpected RCDATA 105 version on thin winmm.dll: {ver}"
 
     print(
@@ -236,13 +300,54 @@ def check_step6_ui_dir_isolation() -> None:
     )
 
 
+def check_step7_split_proxy_bootstrap() -> None:
+    """Verify Workshop split-proxy auto-install & self-update support in Shell and Runtime."""
+    shell_dll = BUILD_LOADER / "GameCore_XP2_Shell_FinalRelease.dll"
+    rt_dll = BUILD_LOADER / "Civ6DllLoader.runtime.dll"
+    proxy_dll = BUILD_LOADER / "winmm.dll"
+    assert shell_dll.is_file(), f"Missing {shell_dll}"
+    assert rt_dll.is_file(), f"Missing {rt_dll}"
+    assert proxy_dll.is_file(), f"Missing {proxy_dll}"
+
+    shell_raw = shell_dll.read_bytes()
+    rt_raw = rt_dll.read_bytes()
+    proxy_pkg_u16 = "Civ6DllLoader.proxy.dll\x00".encode("utf-16-le")
+    rt_tmp_u16 = "Civ6DllLoader.runtime.tmp\x00".encode("utf-16-le")
+    rt_old_u16 = "Civ6DllLoader.runtime_Old.dll\x00".encode("utf-16-le")
+
+    assert proxy_pkg_u16 in shell_raw, "Shell DLL missing Civ6DllLoader.proxy.dll split-proxy lookup"
+    assert rt_tmp_u16 in shell_raw, "Shell DLL missing Civ6DllLoader.runtime.tmp staging"
+    assert proxy_pkg_u16 in rt_raw, "Runtime DLL missing Civ6DllLoader.proxy.dll split self-update"
+    assert rt_old_u16 in rt_raw, "Runtime DLL missing Civ6DllLoader.runtime_Old.dll cleanup/backup"
+
+    ver_rt = read_rcdata105_version(rt_dll)
+    ver_proxy = read_rcdata105_version(proxy_dll)
+    assert ver_rt is not None and ver_rt == ver_proxy, (
+        f"RCDATA 105 version mismatch between runtime ({ver_rt}) and proxy ({ver_proxy})"
+    )
+    print(
+        f"PASS  [Step 7] Split-proxy Workshop bootstrap & self-update verified "
+        f"(Shell + Runtime + Proxy RCDATA 105=v{ver_rt[0]}.{ver_rt[1]}.{ver_rt[2]})"
+    )
+
+
 def main() -> int:
+    global BUILD_LOADER, OBJ_DIR
+    ap = argparse.ArgumentParser(description="Verify Civ6DllLoader x64 PE architectural invariants")
+    ap.add_argument("--build-dir", type=pathlib.Path, default=None,
+                    help="Path to Civ6DllLoader CMake build directory")
+    args = ap.parse_args()
+    if args.build_dir is not None:
+        BUILD_LOADER = args.build_dir.resolve()
+        OBJ_DIR = BUILD_LOADER / "CMakeFiles/Civ6DllLoaderRuntime.dir/DllLoaderRuntime"
+
     check_step1_safeprobe_seh()
     check_step2_veh_jit_popups()
     check_step3_minhook_batching()
     check_step4_thin_winmm_proxy()
     check_step5_sync_entry_bootstrap()
     check_step6_ui_dir_isolation()
+    check_step7_split_proxy_bootstrap()
     return 0
 
 

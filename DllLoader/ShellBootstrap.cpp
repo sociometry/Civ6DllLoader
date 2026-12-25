@@ -19,7 +19,9 @@ namespace {
 
 struct RuntimeCandidate {
     std::wstring path;
+    std::wstring proxyPath;   // non-empty when sibling Civ6DllLoader.proxy.dll matches version
     uint32_t version = 0;
+    bool hasSplitProxy = false;
 };
 
 // ---- 路径辅助：按需增长缓冲，绝不把 MAX_PATH 截断当成成功 ----
@@ -66,8 +68,24 @@ HMODULE LoadModuleFromPath(const std::wstring& path) {
 
 bool BetterThan(const RuntimeCandidate& a, const RuntimeCandidate& b) {
     if (a.version != b.version) return a.version > b.version;
+    // Prefer split-proxy packages over legacy monolithic packages of the same version.
+    if (a.hasSplitProxy != b.hasSplitProxy) return a.hasSplitProxy;
     // Stable tie-break: lexicographically smaller path wins.
     return a.path < b.path;
+}
+
+std::wstring SiblingPath(const std::wstring& filePath, const wchar_t* fileName) {
+    const size_t slash = filePath.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return {};
+    return filePath.substr(0, slash + 1) + fileName;
+}
+
+bool IsThinProxyFile(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return false;
+    if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return false;
+    const uint64_t size = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+    return size > 0 && size < 512u * 1024u;
 }
 
 // 退役旧代理名 version.dll：**只有确认那是我们的 loader 才动**。
@@ -164,6 +182,9 @@ bool InstallLoaderIfMissing() {
     const std::wstring proxyDll = exeDir + L"\\" CIV6_DLL_LOADER_PROXY_FILENAMEW;
     const std::wstring proxyOld = exeDir + L"\\" CIV6_DLL_LOADER_PROXY_OLD_FILENAMEW;
     const std::wstring proxyTmp = exeDir + L"\\" CIV6_DLL_LOADER_PROXY_TMP_FILENAMEW;
+    const std::wstring runtimeDll = exeDir + L"\\" CIV6_DLL_LOADER_RUNTIME_FILENAMEW;
+    const std::wstring runtimeOld = exeDir + L"\\" CIV6_DLL_LOADER_RUNTIME_OLD_FILENAMEW;
+    const std::wstring runtimeTmp = exeDir + L"\\" CIV6_DLL_LOADER_RUNTIME_TMP_FILENAMEW;
     const std::wstring legacyDll = exeDir + L"\\" CIV6_DLL_LOADER_LEGACY_PROXY_FILENAMEW;
     const std::wstring legacyOld = exeDir + L"\\" CIV6_DLL_LOADER_LEGACY_PROXY_OLD_FILENAMEW;
 
@@ -184,27 +205,47 @@ bool InstallLoaderIfMissing() {
     const bool exists = (attr != INVALID_FILE_ATTRIBUTES);
     const bool isDir = exists && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
 
+    const DWORD rtAttr = GetFileAttributesW(runtimeDll.c_str());
+    const bool rtExists = (rtAttr != INVALID_FILE_ATTRIBUTES);
+    const bool rtIsDir = rtExists && (rtAttr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+
     uint32_t installedVersion = 0;
-    if (!isDir && exists && RuntimePackage::ProbeVersionIncludingLoaded(proxyDll, installedVersion)) {
-        // 是我们的 Loader -> 零动作（不复制、不弹窗）。版本落后由 runtime 侧自更新负责。
+    const bool proxyOurs = !isDir && exists &&
+        RuntimePackage::ProbeVersionIncludingLoaded(proxyDll, installedVersion);
+    uint32_t installedRuntimeVersion = 0;
+    const bool runtimeOurs = !rtIsDir && rtExists &&
+        RuntimePackage::ProbeVersionIncludingLoaded(runtimeDll, installedRuntimeVersion);
+    const bool proxyIsThin = proxyOurs && IsThinProxyFile(proxyDll);
+
+    // On Wine/Proton, if a legacy monolithic winmm.dll (no split runtime) is present without
+    // thin proxy, check whether a split-proxy candidate is available so Workshop can upgrade it.
+    if (proxyOurs && (!proxyIsThin || runtimeOurs) &&
+        !(ProtonCompat::IsWine() && !proxyIsThin)) {
+        // 是我们的 Loader 且结构完整 -> 零动作（不复制、不弹窗）。版本落后由 runtime 侧自更新负责。
         // 旧代理名 version.dll 若也是我们的（薄壳装好 winmm 但退役失败的机器），在这里补一次退役。
-        Logger::Log("InstallLoaderIfMissing: our loader already installed v=0x%08X: %ls",
-            installedVersion, proxyDll.c_str());
+        Logger::Log("InstallLoaderIfMissing: our loader already installed v=0x%08X (split=%d): %ls",
+            installedVersion, proxyIsThin ? 1 : 0, proxyDll.c_str());
         RetireLegacyProxy(legacyDll, legacyOld);
         s_installed = true;
         return s_installed;
     }
 
-    if (isDir) {
-        Logger::Error("InstallLoaderIfMissing: %ls is a directory; cannot install", proxyDll.c_str());
+    if (isDir || rtIsDir) {
+        Logger::Error("InstallLoaderIfMissing: target path is a directory; cannot install");
         return false;
     }
 
-    // 存在但不是我们的 -> 接管（用与 runtime 侧自更新相同的原子替换流程），见下面 d 步。
+    // 存在但不是我们的（或需要修复/从单 DLL 升级为薄代理）-> 走带备份原子替换流程。
     const bool foreignPresent = exists;
-    if (foreignPresent) {
+    if (foreignPresent && !proxyOurs) {
         Logger::Error("InstallLoaderIfMissing: [WARN] %ls exists but is not Civ6DllLoader "
                     "(foreign winmm.dll proxy or unrelated file); will back it up and take over",
+            proxyDll.c_str());
+    } else if (proxyIsThin && !runtimeOurs) {
+        Logger::Error("InstallLoaderIfMissing: thin %ls present without valid %ls; repairing split install",
+            proxyDll.c_str(), runtimeDll.c_str());
+    } else if (proxyOurs && ProtonCompat::IsWine() && !proxyIsThin) {
+        Logger::Error("InstallLoaderIfMissing: monolithic %ls found under Wine/Proton; checking for split-proxy upgrade",
             proxyDll.c_str());
     }
 
@@ -222,7 +263,7 @@ bool InstallLoaderIfMissing() {
     //    FindRuntimeCandidates deliberately does NOT filter by
     //    mod-enabled state - installation elects by version only (RCDATA 105), which is a
     //    separate path from "plugins load only from enabled mods". Probe versions, elect the
-    //    highest (tie -> lexicographically smaller path).
+    //    highest (tie -> split-proxy > monolithic -> lexicographically smaller path).
     const auto paths = ModScan::FindRuntimeCandidates();
     Logger::Error("InstallLoaderIfMissing: found %zu runtime candidate(s)", paths.size());
 
@@ -231,8 +272,22 @@ bool InstallLoaderIfMissing() {
     for (const auto& path : paths) {
         uint32_t version = 0;
         if (!RuntimePackage::ProbeVersion(path, version)) continue;
-        Logger::Error("InstallLoaderIfMissing: candidate %ls version=0x%08X", path.c_str(), version);
-        ranked.push_back(RuntimeCandidate{path, version});
+        RuntimeCandidate cand;
+        cand.path = path;
+        cand.version = version;
+
+        const std::wstring siblingProxy = SiblingPath(path, CIV6_DLL_LOADER_PROXY_PACKAGE_FILENAMEW);
+        uint32_t proxyVersion = 0;
+        if (!siblingProxy.empty() &&
+            GetFileAttributesW(siblingProxy.c_str()) != INVALID_FILE_ATTRIBUTES &&
+            RuntimePackage::ProbeVersion(siblingProxy, proxyVersion) &&
+            proxyVersion == version) {
+            cand.proxyPath = siblingProxy;
+            cand.hasSplitProxy = true;
+        }
+        Logger::Error("InstallLoaderIfMissing: candidate %ls version=0x%08X splitProxy=%d",
+            path.c_str(), version, cand.hasSplitProxy ? 1 : 0);
+        ranked.push_back(std::move(cand));
     }
 
     if (ranked.empty()) {
@@ -241,41 +296,88 @@ bool InstallLoaderIfMissing() {
         return false;
     }
     std::sort(ranked.begin(), ranked.end(), BetterThan);
-    const std::wstring& bestPath = ranked.front().path;
-    Logger::Error("InstallLoaderIfMissing: elected %ls (version=0x%08X)", bestPath.c_str(), ranked.front().version);
+    const RuntimeCandidate& best = ranked.front();
+    Logger::Error("InstallLoaderIfMissing: elected %ls (version=0x%08X splitProxy=%d)",
+        best.path.c_str(), best.version, best.hasSplitProxy ? 1 : 0);
 
-    // d. 复制到 exe-dir\winmm.tmp，再原子替换成 winmm.dll，然后提示。
-    //    替换的两种入口：
-    //      - 首次安装（目录里没有 winmm.dll）：PublishStaged 用 MoveFileW，不覆盖已有文件；
-    //      - 接管外来文件：走与 runtime 侧自更新【完全相同】的带备份原子替换
-    //        （RuntimePackage::PublishStaged(..., backup) → ReplaceFileW，被拒时回退两步改名 + 回滚）。
-    //
-    //    为什么必须用带备份的替换而不是"先删再拷"：此时 winmm.dll 正被映像映射
-    //    （游戏启动了它），DeleteFileW 会因共享冲突失败；ReplaceFileW 能把被替换文件
-    //    重命名到备份名再让新文件顶上，被映射的文件也能改名 —— 这正是自更新选它的原因。
-    //
-    //    备份名沿用自更新那套 winmm_Old.dll，语义统一：它只是"被顶掉的旧文件"，
-    //    进程内不会被任何人加载（游戏只按名字导入 winmm.dll），需要时由用户自行取用。
-    if (!RuntimePackage::StageCandidate(bestPath, proxyTmp, ranked.front().version)) {
-        Logger::Error("InstallLoaderIfMissing: staging failed for %ls", bestPath.c_str());
-        return false;
+    // If a monolithic loader was already installed under Wine/Proton and no split-proxy candidate
+    // exists, leave the existing installation intact.
+    if (proxyOurs && !proxyIsThin && !best.hasSplitProxy) {
+        Logger::Log("InstallLoaderIfMissing: no split-proxy candidate found; keeping existing monolithic %ls",
+            proxyDll.c_str());
+        RetireLegacyProxy(legacyDll, legacyOld);
+        s_installed = true;
+        return s_installed;
     }
 
-    if (foreignPresent) {
-        if (!RuntimePackage::PublishStaged(proxyTmp, proxyDll, proxyOld)) {
-            Logger::Error("InstallLoaderIfMissing: takeover of foreign winmm.dll failed; "
-                        "original file left in place (or restored)");
+    // d. Stage & atomically publish.
+    //    Split-proxy mode: install Civ6DllLoader.runtime.dll FIRST, then thin winmm.dll proxy,
+    //    so winmm.dll is never observed without its companion runtime on disk.
+    //    Legacy monolithic mode: copy Civ6DllLoader.runtime.dll directly as winmm.dll.
+    if (best.hasSplitProxy) {
+        if (!RuntimePackage::StageCandidate(best.path, runtimeTmp, best.version)) {
+            Logger::Error("InstallLoaderIfMissing: staging runtime failed for %ls", best.path.c_str());
             return false;
         }
-        Logger::Error("InstallLoaderIfMissing: took over foreign winmm.dll "
-                    "(previous file moved to %ls)", proxyOld.c_str());
+        if (!RuntimePackage::StageCandidate(best.proxyPath, proxyTmp, best.version)) {
+            DeleteFileW(runtimeTmp.c_str());
+            Logger::Error("InstallLoaderIfMissing: staging split proxy failed for %ls", best.proxyPath.c_str());
+            return false;
+        }
+
+        if (rtExists) {
+            if (!RuntimePackage::PublishStaged(runtimeTmp, runtimeDll, runtimeOld)) {
+                DeleteFileW(proxyTmp.c_str());
+                Logger::Error("InstallLoaderIfMissing: publishing %ls failed", runtimeDll.c_str());
+                return false;
+            }
+        } else {
+            if (!RuntimePackage::PublishStaged(runtimeTmp, runtimeDll)) {
+                DeleteFileW(proxyTmp.c_str());
+                Logger::Error("InstallLoaderIfMissing: initial publish of %ls failed", runtimeDll.c_str());
+                return false;
+            }
+            DeleteFileW(runtimeOld.c_str());
+        }
+
+        if (foreignPresent) {
+            if (!RuntimePackage::PublishStaged(proxyTmp, proxyDll, proxyOld)) {
+                Logger::Error("InstallLoaderIfMissing: publishing split proxy %ls failed", proxyDll.c_str());
+                return false;
+            }
+            Logger::Error("InstallLoaderIfMissing: replaced %ls with split proxy (previous file moved to %ls)",
+                proxyDll.c_str(), proxyOld.c_str());
+        } else {
+            if (!RuntimePackage::PublishStaged(proxyTmp, proxyDll)) {
+                return false;
+            }
+            DeleteFileW(proxyOld.c_str());
+        }
+        Logger::Log("InstallLoaderIfMissing: installed split-proxy %ls + %ls -> %ls",
+            best.proxyPath.c_str(), best.path.c_str(), exeDir.c_str());
     } else {
-        // 首次安装：目录里没有 winmm.dll，用不带备份的发布（MoveFileW，不覆盖已有文件）。
-        if (!RuntimePackage::PublishStaged(proxyTmp, proxyDll)) {
+        if (!RuntimePackage::StageCandidate(best.path, proxyTmp, best.version)) {
+            Logger::Error("InstallLoaderIfMissing: staging failed for %ls", best.path.c_str());
             return false;
         }
-        // 此时 winmm_Old.dll 只可能是上次自更新/接管的残留，且本次发布没用它 → 清掉。
-        DeleteFileW(proxyOld.c_str());
+
+        if (foreignPresent) {
+            if (!RuntimePackage::PublishStaged(proxyTmp, proxyDll, proxyOld)) {
+                Logger::Error("InstallLoaderIfMissing: takeover of foreign winmm.dll failed; "
+                            "original file left in place (or restored)");
+                return false;
+            }
+            Logger::Error("InstallLoaderIfMissing: took over foreign winmm.dll "
+                        "(previous file moved to %ls)", proxyOld.c_str());
+        } else {
+            // 首次安装：目录里没有 winmm.dll，用不带备份的发布（MoveFileW，不覆盖已有文件）。
+            if (!RuntimePackage::PublishStaged(proxyTmp, proxyDll)) {
+                return false;
+            }
+            // 此时 winmm_Old.dll 只可能是上次自更新/接管的残留，且本次发布没用它 → 清掉。
+            DeleteFileW(proxyOld.c_str());
+        }
+        Logger::Log("InstallLoaderIfMissing: installed %ls -> %ls", best.path.c_str(), proxyDll.c_str());
     }
 
     // f. 退役旧代理名：只有确认那是我们的 loader 才动（外来 version.dll 一律不碰）。
@@ -293,7 +395,6 @@ bool InstallLoaderIfMissing() {
     }
 
     s_installed = true;
-    Logger::Log("InstallLoaderIfMissing: installed %ls -> %ls", bestPath.c_str(), proxyDll.c_str());
     return s_installed;
 }
 
