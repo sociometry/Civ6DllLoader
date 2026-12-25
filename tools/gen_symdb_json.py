@@ -43,6 +43,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import struct
 import subprocess
 
@@ -367,19 +368,37 @@ def uniq_closure():
 
 
 def fix_undemangled(names, demumble):
-    """对仍是 mangled 形态的名字跑一次 demumble，返回 {原名: 修复后}。"""
-    if not names or not demumble or not os.path.isfile(demumble):
+    """对仍是 mangled 形态的名字跑一次 demumble 或 llvm-undname，返回 {原名: 修复后}。"""
+    if not names or not demumble:
         return {}
+    exe = demumble if os.path.isfile(demumble) else shutil.which(demumble)
+    if not exe:
+        return {}
+    is_llvm_undname = "llvm-undname" in os.path.basename(exe).lower()
+    cmd = [exe, "--no-access-specifier", "--no-calling-convention", "--no-member-type"] if is_llvm_undname else [exe]
     try:
-        proc = subprocess.run([demumble], input="\n".join(names),
+        proc = subprocess.run(cmd, input="\n".join(names) + "\n",
                               capture_output=True, text=True, timeout=600)
     except Exception as e:                       # noqa: BLE001
         print("  ! demumble 失败：%s" % e)
         return {}
     out = {}
-    for src, dst in zip(names, proc.stdout.splitlines()):
-        if dst and dst != src:
-            out[src] = dst
+    lines = proc.stdout.splitlines()
+    if is_llvm_undname:
+        i = 0
+        for src in names:
+            while i < len(lines) and lines[i] != src:
+                i += 1
+            if i + 1 < len(lines) and lines[i + 1] and not lines[i + 1].startswith("error:"):
+                if lines[i + 1] != src:
+                    out[src] = lines[i + 1]
+                i += 2
+            else:
+                i += 1
+    else:
+        for src, dst in zip(names, lines):
+            if dst and dst != src:
+                out[src] = dst
     return out
 
 
@@ -571,7 +590,7 @@ def main():
     ap.add_argument("--asm", required=True, help="rdata.asm")
     ap.add_argument("--image", required=True, help="配套 PE 映像（读 vtable 槽值）")
     ap.add_argument("--out", required=True, help="输出 JSON")
-    ap.add_argument("--demumble", help="demumble.exe（可选；不给则未 demangle 的名字退化成 sub_0x）")
+    ap.add_argument("--demumble", help="demumble 或 llvm-undname 路径/命令名（可选；不给则未 demangle 的名字退化成 sub_0x）")
     ap.add_argument("--strings", help="FuncStrings.json（可选；export_materials 产出，加字符串表+strRefs）")
     ap.add_argument("--verify", action="store_true", help="生成后自检")
     args = ap.parse_args()

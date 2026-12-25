@@ -5,6 +5,27 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_C_STANDARD 11)
 
+option(CIV6_BUILD_LOADER "Build Windows x64 Civ6DllLoader DLLs via MinGW-Clang (runtime, shell, thin winmm proxy)" ${WIN32})
+if(CMAKE_CROSSCOMPILING)
+    set(CIV6_BUILD_TOOLS_DEFAULT OFF)
+else()
+    set(CIV6_BUILD_TOOLS_DEFAULT ON)
+endif()
+option(CIV6_BUILD_TOOLS "Build native host CLI tools (buildcalc, hash_selfcheck, lzma_selftest)" ${CIV6_BUILD_TOOLS_DEFAULT})
+
+# ---------------- Shared portable third-party libraries ----------------
+
+# HDE64 disassembler (shared by MinHook, NormHash, buildcalc, hash_selfcheck)
+add_library(hde64 STATIC third_party/hde/hde64.c)
+target_include_directories(hde64 PUBLIC third_party/hde)
+target_compile_options(hde64 PRIVATE -O3 -DNDEBUG -w)
+
+# LZMA decoder (shared by Civ6DllLoaderRuntime, buildcalc matchmode, lzma_selftest)
+add_library(lzma_dec STATIC third_party/lzma/LzmaDec.c)
+target_include_directories(lzma_dec PUBLIC third_party/lzma)
+target_compile_options(lzma_dec PRIVATE -O3 -DNDEBUG -w)
+
+if(CIV6_BUILD_LOADER)
 # Common cross-compile flags for Windows x64 DLLs with real SEH support
 set(CIV6_COMMON_FLAGS
     -O3
@@ -59,23 +80,18 @@ target_compile_options(asmjit PRIVATE -O3 -msse4.2 -mpopcnt -mbmi -mbmi2 -mlzcnt
 
 # 2. HDE64 + MinHook (built from C source for MinGW/Clang)
 add_library(minhook STATIC
-    third_party/hde/hde64.c
     third_party/minhook/buffer.c
     third_party/minhook/trampoline.c
     third_party/minhook/hook.c
 )
 target_include_directories(minhook PUBLIC DllLoaderRuntime third_party/hde third_party/minhook)
+target_link_libraries(minhook PUBLIC hde64)
 target_compile_options(minhook PRIVATE -O3 -msse4.2 -mpopcnt -mbmi -mbmi2 -mlzcnt -DNDEBUG -DWIN32_LEAN_AND_MEAN -Wno-everything)
 
 # 3. SQLite3 (amalgamation)
 add_library(sqlite3_bundled STATIC third_party/sqlite/sqlite3.c)
 target_include_directories(sqlite3_bundled PUBLIC third_party/sqlite)
 target_compile_options(sqlite3_bundled PRIVATE -O3 -msse4.2 -mpopcnt -mbmi -mbmi2 -mlzcnt -DNDEBUG -DWIN32_LEAN_AND_MEAN -DSQLITE_OMIT_SEH -Wno-everything)
-
-# 4. LZMA decoder
-add_library(lzma_dec STATIC third_party/lzma/LzmaDec.c)
-target_include_directories(lzma_dec PUBLIC third_party/lzma)
-target_compile_options(lzma_dec PRIVATE -O3 -msse4.2 -mpopcnt -mbmi -mbmi2 -mlzcnt -DNDEBUG -Wno-everything)
 
 # ---------------- Sidecar.rc compiled via windres ----------------
 set(SIDECAR_RC_SRC "${CMAKE_CURRENT_SOURCE_DIR}/DllLoaderRuntime/Sidecar.rc")
@@ -272,3 +288,51 @@ target_link_options(Civ6WinmmProxy PRIVATE
     -Wl,-s
 )
 target_link_libraries(Civ6WinmmProxy PRIVATE kernel32)
+endif() # CIV6_BUILD_LOADER
+
+# ---------------- Native Host CLI Tools (built from source) ----------------
+if(CIV6_BUILD_TOOLS)
+    set(CIV6_TOOLS_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/tools")
+    set(CIV6_TOOL_CXX_FLAGS -O3 -DNDEBUG -ffunction-sections -fdata-sections -Wno-unknown-pragmas -Wno-unused-function)
+    set(CIV6_TOOL_C_FLAGS -O3 -DNDEBUG -ffunction-sections -fdata-sections)
+    set(CIV6_TOOL_LINK_FLAGS -Wl,--gc-sections)
+
+    # buildcalc (includes matchmode.cpp; computes vices/uniqlen/aob/window/fullhash/headhash/match)
+    add_executable(buildcalc
+        tools/buildcalc.cpp
+        DllLoaderRuntime/NormHash.cpp
+    )
+    target_include_directories(buildcalc PRIVATE
+        DllLoaderRuntime
+        third_party/hde
+        third_party/lzma
+    )
+    target_compile_options(buildcalc PRIVATE ${CIV6_TOOL_CXX_FLAGS})
+    target_link_options(buildcalc PRIVATE ${CIV6_TOOL_LINK_FLAGS})
+    target_link_libraries(buildcalc PRIVATE hde64 lzma_dec)
+    set_target_properties(buildcalc PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CIV6_TOOLS_OUT_DIR}")
+
+    # hash_selfcheck (cross-checks build-time fullhash vs runtime NormHash::MaskedBodyHash)
+    add_executable(hash_selfcheck
+        tools/hash_selfcheck.cpp
+        DllLoaderRuntime/NormHash.cpp
+    )
+    target_include_directories(hash_selfcheck PRIVATE
+        DllLoaderRuntime
+        third_party/hde
+    )
+    target_compile_options(hash_selfcheck PRIVATE ${CIV6_TOOL_CXX_FLAGS})
+    target_link_options(hash_selfcheck PRIVATE ${CIV6_TOOL_LINK_FLAGS})
+    target_link_libraries(hash_selfcheck PRIVATE hde64)
+    set_target_properties(hash_selfcheck PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CIV6_TOOLS_OUT_DIR}")
+
+    # lzma_selftest (verifies C6XC + LZMA1 envelope decoding via third_party/lzma)
+    add_executable(lzma_selftest
+        tools/lzma_selftest.c
+    )
+    target_include_directories(lzma_selftest PRIVATE third_party/lzma)
+    target_compile_options(lzma_selftest PRIVATE ${CIV6_TOOL_C_FLAGS})
+    target_link_options(lzma_selftest PRIVATE ${CIV6_TOOL_LINK_FLAGS})
+    target_link_libraries(lzma_selftest PRIVATE lzma_dec)
+    set_target_properties(lzma_selftest PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CIV6_TOOLS_OUT_DIR}")
+endif() # CIV6_BUILD_TOOLS

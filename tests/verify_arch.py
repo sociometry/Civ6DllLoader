@@ -14,6 +14,7 @@ import re
 import struct
 import subprocess
 import sys
+import tempfile
 
 LOADER_DIR = pathlib.Path(__file__).resolve().parents[1]
 ROOT = LOADER_DIR.parent
@@ -335,11 +336,59 @@ def check_step7_split_proxy_bootstrap() -> None:
     )
 
 
+def check_step8_built_tools(tools_build_dir: pathlib.Path | None) -> None:
+    """Verify native CLI tools are built from source and rva_to_symbol.py works end-to-end."""
+    # Verify pure-Python rva_to_symbol.py (no Rust/Cargo toolchain required)
+    r2s = LOADER_DIR / "tools/rva_to_symbol.py"
+    assert r2s.is_file(), f"Missing {r2s}"
+    res_list = subprocess.run([sys.executable, str(r2s), "--list"], capture_output=True, text=True)
+    assert res_list.returncode == 0 and "gamecore" in res_list.stdout and "dx11" in res_list.stdout, (
+        f"rva_to_symbol.py --list failed: {res_list.stdout} {res_list.stderr}"
+    )
+    res_q = subprocess.run([sys.executable, str(r2s), "-dx11", "0xF7B10"], capture_output=True, text=True)
+    assert res_q.returncode == 0 and "GameCore::LoadDLL" in res_q.stdout, (
+        f"rva_to_symbol.py -dx11 0xF7B10 failed: {res_q.stdout} {res_q.stderr}"
+    )
+    res_chk = subprocess.run(
+        [sys.executable, str(r2s), "-dx11", "check", "0xF7B10:GameCore::LoadDLL"],
+        capture_output=True, text=True,
+    )
+    assert res_chk.returncode == 0 and res_chk.stdout.startswith("OK "), (
+        f"rva_to_symbol.py check failed: {res_chk.stdout} {res_chk.stderr}"
+    )
+
+    if tools_build_dir is not None:
+        native_dir = tools_build_dir / "tools"
+        for name in ("buildcalc", "hash_selfcheck", "lzma_selftest"):
+            bin_path = native_dir / name
+            assert bin_path.is_file(), f"Missing native host tool: {bin_path}"
+
+        # Smoke-test lzma_selftest against the runtime symdb container
+        symdb_xp = LOADER_DIR / "DllLoaderRuntime/Civ6DllLoader.symdb.bin.xp"
+        with tempfile.TemporaryDirectory(prefix="civ6-lzma-test-") as tmpdir:
+            out_bin = pathlib.Path(tmpdir) / "symdb.bin"
+            res = subprocess.run(
+                [str(native_dir / "lzma_selftest"), str(symdb_xp), str(out_bin)],
+                capture_output=True, text=True,
+            )
+            assert res.returncode == 0, f"lzma_selftest failed: {res.stdout} {res.stderr}"
+            assert out_bin.read_bytes()[:4] == b"C6SD", "lzma_selftest output missing C6SD magic"
+
+        print(
+            "PASS  [Step 8] Native CLI tools & pure-Python rva_to_symbol.py verified "
+            "(buildcalc/hash_selfcheck/lzma_selftest + symdb LZMA decode + rva_to_symbol.py smoke tests)"
+        )
+    else:
+        print("PASS  [Step 8] Pure-Python rva_to_symbol.py verified")
+
+
 def main() -> int:
     global BUILD_LOADER, OBJ_DIR
     ap = argparse.ArgumentParser(description="Verify Civ6DllLoader x64 PE architectural invariants")
     ap.add_argument("--build-dir", type=pathlib.Path, default=None,
                     help="Path to Civ6DllLoader CMake build directory")
+    ap.add_argument("--tools-build-dir", type=pathlib.Path, default=None,
+                    help="Optional path to native host Civ6DllLoader tools CMake build directory")
     args = ap.parse_args()
     if args.build_dir is not None:
         BUILD_LOADER = args.build_dir.resolve()
@@ -352,6 +401,7 @@ def main() -> int:
     check_step5_sync_entry_bootstrap()
     check_step6_ui_dir_isolation()
     check_step7_split_proxy_bootstrap()
+    check_step8_built_tools(args.tools_build_dir.resolve() if args.tools_build_dir else None)
     return 0
 
 

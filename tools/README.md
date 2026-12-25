@@ -27,15 +27,14 @@ IDB ──export_materials.py──> 素材 ──gen_symdb_json.py(+PE)──> 
 | 工具 | 用途 | 版本管理 |
 | --- | --- | --- |
 | `export_materials.py` | 从当前 IDB 导出素材（函数表 + rdata.asm） | 跟踪 |
-| `gen_symdb_json.py` | IDA 素材 + PE → symdb.json | 跟踪 |
-| `demumble.exe` | mangled → demangled，gen_symdb_json 的修名兜底 | 跟踪 |
+| `gen_symdb_json.py` | IDA 素材 + PE → symdb.json（自动调用 `demumble` 或 `llvm-undname`） | 跟踪 |
 
 ### 运行时产线（→ .xp 容器 → DllLoaderRuntime）
 
 | 工具 | 用途 | 版本管理 |
 | --- | --- | --- |
 | `container.py` | symdb.json + PE → C6SD 容器 → .xp（含 AOB） | 跟踪 |
-| `buildcalc.exe` | 构建期元数据批量计算：vices / uniqlen / aob(mask) / window / fullhash / headhash | 跟踪 |
+| `buildcalc.cpp` | 构建期元数据批量计算：vices / uniqlen / aob(mask) / window / fullhash / headhash（CMake 构建到 `build/tools/buildcalc`） | 源码跟踪，产物不入库 |
 | `aobgen.py` | **只给数据用**的 AOB 生成与校验（全局变量、数据引用） | 跟踪 |
 | `lzma_selftest.c` | 验证 C6XC / LZMA1 信封链路 | 跟踪 |
 
@@ -46,22 +45,21 @@ IDB ──export_materials.py──> 素材 ──gen_symdb_json.py(+PE)──> 
 | `matchmode.cpp` | buildcalc 的 `match` 子命令：跑完整条匹配链路并打印各阶段数字（详见下节） | 跟踪 |
 | `roundtrip.py` | 往返一致性测试：互证 / 矛盾 / 单向，不依赖符号名 | 跟踪 |
 | `build_gate.py` | 构建可复现性闸门：重编 → 哈希对拍 → 重建容器并逐字节比对 | 跟踪 |
-| `hash_selfcheck.cpp` + `hash_selfcheck_build.bat` | 构建期与运行期两份归一化哈希实现对拍 | 跟踪 |
+| `hash_selfcheck.cpp` | 构建期与运行期两份归一化哈希实现对拍（CMake 构建到 `build/tools/hash_selfcheck`） | 源码跟踪，产物不入库 |
 
 ### CLI 与 SDK
 
 | 工具 | 用途 | 版本管理 |
 | --- | --- | --- |
-| `gen_rva_map.py` | symdb.json → data/rva_map.*.z | 跟踪 |
-| `gen_matched.py` | 匹配结果 → data/matched.*.z（rva_to_symbol 内嵌） | 跟踪 |
-| `rva_to_symbol/` + `rva_to_symbol.exe` | RVA↔符号互查（Rust，内嵌符号表） | 跟踪 |
+| `gen_matched.py` | 匹配结果 → `tools/data/matched.*.z`（`rva_to_symbol.py` 读取） | 跟踪 |
+| `rva_to_symbol.py` | RVA↔符号互查（纯 Python 3 标准库，直读 `tools/*.symdb.json` 与 `tools/data/matched.*.z`，无需 Rust/编译） | 跟踪 |
 | `gen_sdk.py` | .map 签名 + symdb 覆盖度 → SDK 绑定 | 跟踪 |
 
-### 二进制与派生文件
+### 构建产物与派生文件
 
 | 文件 | 说明 | 版本管理 |
 | --- | --- | --- |
-| `buildcalc.exe` | 由 `buildcalc.cpp`（含 `matchmode.cpp`）现编 | 跟踪 |
+| `build/tools/buildcalc` / `hash_selfcheck` / `lzma_selftest` | 由顶层 `CMakeLists.txt` 从源码构建 | 不入库 |
 | `materials/`、`materials_old/` | IDA 导出素材（新 / 旧两套） | 不入库 |
 
 

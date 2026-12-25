@@ -34,43 +34,35 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-VS = r"E:\VisualStudio\Products\VC\Auxiliary\Build\vcvarsall.bat"
-CONTAINER = os.path.join(HERE, "Civ6DllLoader.symdb.bin.xp")
+PARENT = os.path.dirname(ROOT)
 COMMITTED_XP = os.path.join(ROOT, "DllLoaderRuntime", "Civ6DllLoader.symdb.bin.xp")
-DEFAULT_GAME = r"E:\SteamLibrary\steamapps\common\Sid Meier's Civilization VI"
+DEFAULT_GAME = os.environ.get(
+    "CIV6_GAME_DIR",
+    os.path.expanduser("~/.local/share/Steam/steamapps/common/Sid Meier's Civilization VI"),
+)
+DEFAULT_DLL = os.path.join(PARENT, "build", "Civ6DllLoader", "Civ6DllLoader.runtime.dll")
 
 
 def run(cmd, **kw):
-    # 强制 UTF-8：Windows 默认 GBK 会让中文输出在 reader 线程里抛 UnicodeDecodeError
     kw.setdefault("encoding", "utf-8")
     kw.setdefault("errors", "replace")
     return subprocess.run(cmd, capture_output=True, text=True, **kw)
 
 
 def compile_all(work):
-    """用 vcvars 环境编译 buildcalc / hash_selfcheck 到 work 目录。"""
-    bat = os.path.join(work, "build.bat")
-    lines = [
-        "@echo off",
-        'call "%s" x64 >nul' % VS,
-        'cd /d "%s"' % ROOT,
-        "cl /nologo /O2 /EHsc /std:c++17 /utf-8 /I DllLoaderRuntime "
-        "/Fe:%s\\buildcalc.exe tools\\buildcalc.cpp "
-        "DllLoaderRuntime\\NormHash.cpp third_party\\hde\\hde64.c "
-        "/Fo:%s\\ /link /SUBSYSTEM:CONSOLE" % (work, work),
-        "cl /nologo /O2 /EHsc /std:c++17 /utf-8 /I DllLoaderRuntime "
-        "/Fe:%s\\hash_selfcheck.exe tools\\hash_selfcheck.cpp "
-        "DllLoaderRuntime\\NormHash.cpp third_party\\hde\\hde64.c "
-        "/Fo:%s\\ /link /SUBSYSTEM:CONSOLE" % (work, work),
-        "echo ===GATE_BUILD %ERRORLEVEL%",
-    ]
-    with open(bat, "w", encoding="utf-8") as f:
-        f.write("\r\n".join(lines) + "\r\n")
-    r = run(["cmd", "/c", bat])
-    out = (r.stdout or "") + (r.stderr or "")
-    ok = "===GATE_BUILD 0" in out
-    errs = [l for l in out.splitlines() if "error C" in l or "error LNK" in l]
-    return ok, errs[:4]
+    """Build native buildcalc and hash_selfcheck via CMake into work directory."""
+    r = run([
+        "cmake", "-S", ROOT, "-B", work, "-G", "Ninja",
+        "-DCIV6_BUILD_LOADER=OFF", "-DCIV6_BUILD_TOOLS=ON",
+    ])
+    if r.returncode != 0:
+        out = ((r.stdout or "") + (r.stderr or "")).splitlines()
+        return False, out[-6:]
+    r = run(["ninja", "-C", work, "buildcalc", "hash_selfcheck"])
+    if r.returncode != 0:
+        out = ((r.stdout or "") + (r.stderr or "")).splitlines()
+        return False, out[-6:]
+    return True, []
 
 
 def gate_hash_selfcheck(work, game_dir):
@@ -90,23 +82,20 @@ def gate_hash_selfcheck(work, game_dir):
         for r, sz in pairs:
             f.write(struct.pack("<II", r, sz))
     fh = os.path.join(work, "fh.bin")
-    r = run([os.path.join(work, "buildcalc.exe"), "fullhash", exe, pbin, fh])
+    buildcalc = os.path.join(work, "tools", "buildcalc")
+    selfcheck = os.path.join(work, "tools", "hash_selfcheck")
+    r = run([buildcalc, "fullhash", exe, pbin, fh])
     if r.returncode != 0:
         return None, "buildcalc fullhash 失败"
-    r = run([os.path.join(work, "hash_selfcheck.exe"), exe, pbin,
-             os.path.join(work, "buildcalc.exe"), fh])
+    r = run([selfcheck, exe, pbin, buildcalc, fh])
     out = (r.stdout or "").strip()
     return r.returncode == 0, out
 
 
-def gate_dll_embedding():
-    """已提交的 runtime.dll 里嵌的容器，必须等于已提交的 .xp。
-
-    这个检查是被真实事故逼出来的：容器早已重建，但 DLL 因为 MSBuild 增量跳过了
-    RC 编译，一直嵌着旧容器，而所有其它检查（容器 validate、匹配率）都照常通过。
-    """
+def gate_dll_embedding(dll_path):
+    """构建出的 runtime.dll 里嵌的容器，必须等于已提交的 .xp。"""
     import struct, hashlib, lzma
-    dll = os.path.join(ROOT, "x64", "Release", "Civ6DllLoader.runtime.dll")
+    dll = dll_path
     if not os.path.exists(dll):
         return None, "找不到 %s" % dll
     if not os.path.exists(COMMITTED_XP):
@@ -162,7 +151,7 @@ def gate_container(work, game_dir):
         "--gamecore-dll", os.path.join(game_dir, "DLC", "Expansion2", "Binaries", "Win64",
                                        "GameCore_XP2_FinalRelease.dll"),
         "--out", out,
-        "--buildcalc", os.path.join(work, "buildcalc.exe"),
+        "--buildcalc", os.path.join(work, "tools", "buildcalc"),
     ]
     r = run(args)
     if not os.path.exists(out):
@@ -182,14 +171,15 @@ def gate_container(work, game_dir):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--game-dir", default=DEFAULT_GAME)
+    ap.add_argument("--dll", default=DEFAULT_DLL)
     ap.add_argument("--quick", action="store_true", help="只编译 + 哈希对拍，跳过容器重建")
     args = ap.parse_args()
 
     work = tempfile.mkdtemp(prefix="buildgate-")
     failed = False
     try:
-        print("[1/4] 校验已提交 DLL 嵌入的容器 ...")
-        ok, msg = gate_dll_embedding()
+        print("[1/4] 校验已构建 DLL 嵌入的容器 ...")
+        ok, msg = gate_dll_embedding(args.dll)
         if ok is True:
             print("  OK ", msg)
         elif ok is False:

@@ -6,8 +6,6 @@
 
 #include <algorithm>
 
-#pragma comment(lib, "libMinHook.x64.lib")
-
 namespace Runtime {
 	std::mutex& MinHookMutex() {
 		static std::mutex mutex;

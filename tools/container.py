@@ -133,6 +133,26 @@ import pefile
 
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def find_buildcalc(explicit=None):
+    """Locate source-built native buildcalc executable."""
+    if explicit:
+        return explicit if os.path.isfile(explicit) else None
+    env_p = os.environ.get("CIV6_BUILDCALC")
+    if env_p and os.path.isfile(env_p):
+        return env_p
+    repo = os.path.dirname(HERE)
+    parent = os.path.dirname(repo)
+    for d in (
+        os.path.join(repo, "build", "tools"),
+        os.path.join(parent, "build", "Civ6DllLoader-tools", "tools"),
+        HERE,
+    ):
+        cand = os.path.join(d, "buildcalc")
+        if os.path.isfile(cand):
+            return cand
+    return shutil.which("buildcalc")
 ROOT = os.path.dirname(HERE)
 
 # 去 DRM 的 exe 会删掉末节的 .bind 段（SecVR 遗留段），SizeOfImage 随之变小而 TDS/pdata 不变。
@@ -250,8 +270,8 @@ def uniq_lens_via_helper(pe_path, rvas, sizes):
     实测（DX11，60,587 个函数）：Python 版约 131 秒（瓶颈是 capstone 逐指令的
     detail 解包），C++ 版在 3 秒量级。
     """
-    helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "buildcalc.exe")
-    if not os.path.exists(helper):
+    helper = find_buildcalc()
+    if not helper:
         return None
     fd1, inp = tempfile.mkstemp(suffix=".bin"); os.close(fd1)
     fd2, outp = tempfile.mkstemp(suffix=".bin"); os.close(fd2)
@@ -386,9 +406,8 @@ def vices_via_helper(pe_path, rvas, sizes, helper_path=None):
     实测 Python 版三模块合计约 247 秒，C++ 版在秒级。helper 不在时返回 None，
     调用方回退到 Python 实现。helper_path 省略时用 tools/buildcalc.exe。
     """
-    helper = helper_path or os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                         "buildcalc.exe")
-    if not os.path.exists(helper):
+    helper = find_buildcalc(helper_path)
+    if not helper:
         return None
     fd1, inp = tempfile.mkstemp(suffix=".bin"); os.close(fd1)
     fd2, outp = tempfile.mkstemp(suffix=".bin"); os.close(fd2)
@@ -489,8 +508,8 @@ def window_offsets_via_helper(pe_path, rvas, sizes, uniq_lens):
 
     实测 20000 个函数 1.94 秒（Python 版 12.96 秒），与 Python 版 0 处不符。
     """
-    helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "buildcalc.exe")
-    if not os.path.exists(helper):
+    helper = find_buildcalc()
+    if not helper:
         return None
     fd1, inp = tempfile.mkstemp(suffix=".bin"); os.close(fd1)
     fd2, outp = tempfile.mkstemp(suffix=".bin"); os.close(fd2)
@@ -640,8 +659,8 @@ def aob_via_helper(pe_path, pairs):
     pairs = [(rva, ln)]，与 run_aob 的 records 同序同源。
     实测 5000 个函数 0.03 秒，与 aobgen.instruction_mask 逐字节一致。
     """
-    helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "buildcalc.exe")
-    if not os.path.exists(helper):
+    helper = find_buildcalc()
+    if not helper:
         return None
     fd1, inp = tempfile.mkstemp(suffix=".bin"); os.close(fd1)
     fd2, outp = tempfile.mkstemp(suffix=".bin"); os.close(fd2)
@@ -673,8 +692,8 @@ def aob_via_helper(pe_path, pairs):
 
 def full_hashes_via_helper(pe_path, rvas, sizes):
     """调 helper 算全函数体归一化哈希；helper 缺失返回 None。"""
-    helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'buildcalc.exe')
-    if not pe_path or not os.path.exists(helper):
+    helper = find_buildcalc()
+    if not pe_path or not helper:
         return None
     fd1, inp = tempfile.mkstemp(suffix='.bin'); os.close(fd1)
     fd2, outp = tempfile.mkstemp(suffix='.bin'); os.close(fd2)
