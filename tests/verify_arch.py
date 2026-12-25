@@ -319,6 +319,10 @@ def check_step7_split_proxy_bootstrap() -> None:
     assert rt_tmp_u16 in shell_raw, "Shell DLL missing Civ6DllLoader.runtime.tmp staging"
     assert proxy_pkg_u16 in rt_raw, "Runtime DLL missing Civ6DllLoader.proxy.dll split self-update"
     assert rt_old_u16 in rt_raw, "Runtime DLL missing Civ6DllLoader.runtime_Old.dll cleanup/backup"
+    usage_src = (LOADER_DIR / "DllLoaderRuntime/LoaderUsage.cpp").read_text(encoding="utf-8")
+    assert "CIV6_DLL_LOADER_RUNTIME_OLD_FILENAMEW" in usage_src and "RemoveOrRetireFile" in usage_src, (
+        "LoaderUsage.cpp must remove/retire companion Civ6DllLoader.runtime.dll on UninstallSelf"
+    )
 
     ver_rt = read_rcdata105_version(rt_dll)
     ver_proxy = read_rcdata105_version(proxy_dll)

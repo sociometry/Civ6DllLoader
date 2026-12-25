@@ -57,6 +57,7 @@ bool DirHasPluginDll(const fs::path& dir) {
         const std::wstring name = it->path().filename().wstring();
         if (_wcsicmp(it->path().extension().c_str(), L".dll") != 0) continue;
         if (_wcsicmp(name.c_str(), CIV6_DLL_LOADER_RUNTIME_FILENAMEW) == 0) continue;
+        if (_wcsicmp(name.c_str(), CIV6_DLL_LOADER_PROXY_PACKAGE_FILENAMEW) == 0) continue;
         if (_wcsicmp(name.c_str(), L"GameCore_XP2_Shell_FinalRelease.dll") == 0) continue;
         if (_wcsicmp(name.c_str(), L"GameCore_XP2_CE_FinalRelease.dll") == 0) continue;
         if (_wcsicmp(name.c_str(), L"GameCore_XP2_FinalRelease.dll") == 0) continue;
@@ -71,6 +72,7 @@ bool UsesThisLoader(const fs::path& modRoot) {
     if (!fs::is_directory(win64, ec)) return false;
     if (fs::exists(win64 / L"GameCore_XP2_Shell_FinalRelease.dll", ec)) return true;
     if (fs::exists(win64 / CIV6_DLL_LOADER_RUNTIME_FILENAMEW, ec)) return true;
+    if (fs::exists(win64 / CIV6_DLL_LOADER_PROXY_PACKAGE_FILENAMEW, ec)) return true;
     return DirHasPluginDll(win64 / L"Plugins" / L"Global") ||
            DirHasPluginDll(win64 / L"Plugins" / L"GameCore");
 }
@@ -187,6 +189,51 @@ std::vector<UserMod> CollectUserMods(const std::wstring& language) {
     return out;
 }
 
+bool RemoveOrRetireFile(const fs::path& filePath, const fs::path& backupPath, DWORD& outError) {
+    outError = 0;
+    // Clear any stale backup first (best-effort).
+    if (!DeleteFileW(backupPath.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) {
+        Logger::Error("LoaderUsage: clearing stale %ls failed err=%lu (continuing)",
+            backupPath.c_str(), GetLastError());
+    }
+
+    // Try direct delete first: succeeds immediately under Wine/Proton (POSIX unlink of mapped
+    // files), leaving zero *_Old.dll clutter. On Windows, mapped DLLs return ERROR_ACCESS_DENIED,
+    // so we fall back to renaming to backupPath (FILE_SHARE_DELETE allows rename while mapped).
+    if (DeleteFileW(filePath.c_str())) {
+        Logger::Log("LoaderUsage: deleted %ls", filePath.c_str());
+        return true;
+    }
+    const DWORD delErr = GetLastError();
+    if (delErr == ERROR_FILE_NOT_FOUND) {
+        return true;
+    }
+
+    if (MoveFileW(filePath.c_str(), backupPath.c_str())) {
+        Logger::Log("LoaderUsage: retired %ls -> %ls", filePath.c_str(), backupPath.c_str());
+        return true;
+    }
+    outError = GetLastError();
+    Logger::Error("LoaderUsage: DeleteFileW(err=%lu) and MoveFileW(%ls -> %ls, err=%lu) both failed",
+        delErr, filePath.c_str(), backupPath.c_str(), outError);
+    return false;
+}
+
+void CleanupPdataCaches(const fs::path& exeDir) {
+    std::error_code ec;
+    const fs::path stateDir = exeDir / L"Civ6DllLoader";
+    if (!fs::is_directory(stateDir, ec)) return;
+    for (fs::directory_iterator it(stateDir, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code fileEc;
+        if (!it->is_regular_file(fileEc)) continue;
+        const std::wstring name = it->path().filename().wstring();
+        if (name.rfind(L"pdata_cache", 0) == 0 &&
+            _wcsicmp(it->path().extension().c_str(), L".bin") == 0) {
+            DeleteFileW(it->path().c_str());
+        }
+    }
+}
+
 bool UninstallSelf(HMODULE self, DWORD& outError) {
     outError = 0;
 
@@ -206,25 +253,33 @@ bool UninstallSelf(HMODULE self, DWORD& outError) {
         return false;
     }
 
-    const fs::path oldPath = path.parent_path() / CIV6_DLL_LOADER_PROXY_OLD_FILENAMEW;
-    // 残留的旧备份先清掉：它可能来自上次自更新/接管，删失败不阻断 —— 下面的 MoveFile
-    // 会给出真正的失败原因（例如备份正被占用）。
-    if (!DeleteFileW(oldPath.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) {
-        Logger::Error("LoaderUsage: clearing stale %ls failed err=%lu (continuing)",
-            oldPath.c_str(), GetLastError());
-    }
-
-    // 本模块正被自己映射着（映像以 FILE_SHARE_DELETE 打开），改名可行；
-    // 不重启，本会话继续跑当前已映射的映像。
-    if (!MoveFileW(path.c_str(), oldPath.c_str())) {
-        outError = GetLastError();
-        Logger::Error("LoaderUsage: MoveFileW(%ls -> %ls) failed err=%lu",
-            path.c_str(), oldPath.c_str(), outError);
+    const fs::path exeDir = path.parent_path();
+    const fs::path oldPath = exeDir / CIV6_DLL_LOADER_PROXY_OLD_FILENAMEW;
+    if (!RemoveOrRetireFile(path, oldPath, outError)) {
         return false;
     }
 
-    Logger::Log("LoaderUsage: uninstalled %ls -> %ls (next start loads the system %ls)",
-        path.c_str(), oldPath.c_str(), CIV6_DLL_LOADER_PROXY_FILENAMEW);
+    // In split-proxy mode, also remove/retire companion Civ6DllLoader.runtime.dll so uninstalling
+    // does not leave an orphaned 10 MB runtime DLL behind in Base/Binaries/Win64Steam/.
+    const fs::path runtimePath = exeDir / CIV6_DLL_LOADER_RUNTIME_FILENAMEW;
+    const fs::path runtimeOldPath = exeDir / CIV6_DLL_LOADER_RUNTIME_OLD_FILENAMEW;
+    if (GetFileAttributesW(runtimePath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        DWORD rtErr = 0;
+        if (!RemoveOrRetireFile(runtimePath, runtimeOldPath, rtErr)) {
+            Logger::Error("LoaderUsage: companion %ls cleanup failed err=%lu (proxy already removed)",
+                runtimePath.c_str(), rtErr);
+        }
+    } else {
+        DeleteFileW(runtimeOldPath.c_str());
+    }
+
+    // Best-effort cleanup of stale legacy backup & symbol cache files (never touches
+    // Civ6DllLoader\UI\ while the main menu UI watcher is active).
+    DeleteFileW((exeDir / CIV6_DLL_LOADER_LEGACY_PROXY_OLD_FILENAMEW).c_str());
+    CleanupPdataCaches(exeDir);
+
+    Logger::Log("LoaderUsage: uninstalled split-proxy loader from %ls (next start loads system %ls)",
+        exeDir.c_str(), CIV6_DLL_LOADER_PROXY_FILENAMEW);
     return true;
 }
 
