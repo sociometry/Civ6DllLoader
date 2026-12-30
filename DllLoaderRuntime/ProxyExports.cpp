@@ -1,31 +1,23 @@
-// ProxyExports.cpp -- Civ6DllLoader forwarding exports (winmm.dll).
+// ProxyExports.cpp -- Civ6DllLoader forwarding exports (winmm.dll + aux version.dll).
 //
-// GENERATED FILE -- do not edit by hand. Regenerate after changing the proxy target
-// or after a Windows update changes the real DLL's exports:
+// Proton/Wine compatible dynamic runtime forwarding:
+//   Instead of PE export forwarder strings pointing to \\.\GLOBALROOT\SystemRoot\System32\...
+//   (which Wine/Proton's ntdll loader does not resolve reliably), we export thin x64 tail-call
+//   thunks (ProxyThunks.S + ProxyExports.def) that lazily load the real system32\winmm.dll
+//   and system32\version.dll via GetSystemDirectoryW + LoadLibraryW on first call (outside
+//   DllMain / loader lock) and jump directly to the real function.
 //
-//   python tools/gen_proxy_exports.py C:\Windows\System32\winmm.dll -o DllLoaderRuntime/ProxyExports.cpp
-//     --aux C:\Windows\System32\version.dll --aux-base 183
-//
-// Source: C:\Windows\System32\winmm.dll (181 exports, ordinal base 2, 180 named, 1 unnamed, 0 forwarded)
-//
-// 作用（docs/ARCHITECTURE.md §1.1）：Loader 以 winmm.dll 名义安装在游戏 exe 目录时，
-// exe 对它的静态导入必须原样落到系统真 DLL 上，否则版本查询/计时器/音频等一切
-// 依赖它的代码都会失效。
-//
-// 为什么是 GLOBALROOT 绝对路径，而不是 .def 里的 "name=WINMM.Func"：
-// 后者按普通 DLL 搜索顺序解析，exe 目录里这份代理自己会第一个命中 -> 自转发死循环。
-// 绝对路径绕过搜索顺序，直接指向系统目录里的真身。
-//
-// 序号与真 DLL 完全一致，因此按序号（GetProcAddress(h, MAKEINTRESOURCE(n)) 或
-// 序号导入）使用它的模块也能正确落地；真 DLL 里无名的序号这里以 NONAME 复刻。
+// On MSVC builds without ProxyThunks.S, the original linker forwarders remain available via
+// #if defined(_MSC_VER) && !defined(CIV6_USE_DYNAMIC_PROXY).
 
 #include "pch.h"
+#include <cstdint>
+#include <string>
 
-// 本项目只有 x64 配置，转发目标固定 System32。
+#if defined(_MSC_VER) && !defined(CIV6_USE_DYNAMIC_PROXY)
 #define MAKE_EXPORT(name, ord) "/EXPORT:" name "=\\\\.\\\\GLOBALROOT\\\\SystemRoot\\\\System32\\\\winmm.dll." name ",@" #ord
 #define MAKE_EXPORT_NONAME(name, ord) "/EXPORT:" name "=\\\\.\\\\GLOBALROOT\\\\SystemRoot\\\\System32\\\\winmm.dll.#" #ord ",@" #ord ",NONAME"
-
-// ordinal 2 has no name in the real DLL; replicate it as NONAME.
+#define MAKE_AUX_EXPORT(name, ord) "/EXPORT:" name "=\\\\.\\\\GLOBALROOT\\\\SystemRoot\\\\System32\\\\version.dll." name ",@" #ord
 #pragma comment(linker, MAKE_EXPORT_NONAME("__proxy2", 2))
 #pragma comment(linker, MAKE_EXPORT("mciExecute", 3))
 #pragma comment(linker, MAKE_EXPORT("CloseDriver", 4))
@@ -207,21 +199,6 @@
 #pragma comment(linker, MAKE_EXPORT("waveOutSetVolume", 180))
 #pragma comment(linker, MAKE_EXPORT("waveOutUnprepareHeader", 181))
 #pragma comment(linker, MAKE_EXPORT("waveOutWrite", 182))
-
-// ---------------------------------------------------------------------------
-// 附属导出：version.dll 的函数集（序号从 183 起，与上面的真序号不冲突）
-//
-// 为什么需要：1.0.x 的 loader 是以 version.dll 名字安装的，它的自更新会把【本文件】
-// 装到 version.dll 那个名字上。那个名字必须继续导出 VERSION.dll 的函数，否则 exe 的
-// 静态导入（GetFileVersionInfo*/VerQueryValue 等）在加载期就解析失败，游戏直接启动
-// 不了 —— 而把名字搬到 winmm.dll 要等下一次启动（LegacyProxyMigration）。
-//
-// 对 winmm.dll 这个角色没有任何影响：没有模块从 winmm.dll 导入这些名字，多出来的
-// 只是导出表项。真 version.dll 的这些导出本来就是名称导出，序号是这里自己排的，
-// 按序号导入 version.dll 的模块在这条历史路径上不受支持（换成 winmm.dll 之后也不再需要）。
-// ---------------------------------------------------------------------------
-#define MAKE_AUX_EXPORT(name, ord) "/EXPORT:" name "=\\\\.\\\\GLOBALROOT\\\\SystemRoot\\\\System32\\\\version.dll." name ",@" #ord
-
 #pragma comment(linker, MAKE_AUX_EXPORT("GetFileVersionInfoA", 183))
 #pragma comment(linker, MAKE_AUX_EXPORT("GetFileVersionInfoByHandle", 184))
 #pragma comment(linker, MAKE_AUX_EXPORT("GetFileVersionInfoExA", 185))
@@ -239,3 +216,288 @@
 #pragma comment(linker, MAKE_AUX_EXPORT("VerLanguageNameW", 197))
 #pragma comment(linker, MAKE_AUX_EXPORT("VerQueryValueA", 198))
 #pragma comment(linker, MAKE_AUX_EXPORT("VerQueryValueW", 199))
+#else
+
+namespace {
+
+struct ProxySpec {
+    const char* name;   // nullptr -> resolve by ordinal
+    uint16_t ordinal;
+    uint8_t libIndex;   // 0 = winmm.dll, 1 = version.dll
+};
+
+constexpr size_t kProxyCount = 198;
+
+static const ProxySpec kProxySpecs[kProxyCount] = {
+    { nullptr, 2, 0 },
+    { "mciExecute", 3, 0 },
+    { "CloseDriver", 4, 0 },
+    { "DefDriverProc", 5, 0 },
+    { "DriverCallback", 6, 0 },
+    { "DrvGetModuleHandle", 7, 0 },
+    { "GetDriverModuleHandle", 8, 0 },
+    { "OpenDriver", 9, 0 },
+    { "PlaySound", 10, 0 },
+    { "PlaySoundA", 11, 0 },
+    { "PlaySoundW", 12, 0 },
+    { "SendDriverMessage", 13, 0 },
+    { "WOWAppExit", 14, 0 },
+    { "auxGetDevCapsA", 15, 0 },
+    { "auxGetDevCapsW", 16, 0 },
+    { "auxGetNumDevs", 17, 0 },
+    { "auxGetVolume", 18, 0 },
+    { "auxOutMessage", 19, 0 },
+    { "auxSetVolume", 20, 0 },
+    { "joyConfigChanged", 21, 0 },
+    { "joyGetDevCapsA", 22, 0 },
+    { "joyGetDevCapsW", 23, 0 },
+    { "joyGetNumDevs", 24, 0 },
+    { "joyGetPos", 25, 0 },
+    { "joyGetPosEx", 26, 0 },
+    { "joyGetThreshold", 27, 0 },
+    { "joyReleaseCapture", 28, 0 },
+    { "joySetCapture", 29, 0 },
+    { "joySetThreshold", 30, 0 },
+    { "mciDriverNotify", 31, 0 },
+    { "mciDriverYield", 32, 0 },
+    { "mciFreeCommandResource", 33, 0 },
+    { "mciGetCreatorTask", 34, 0 },
+    { "mciGetDeviceIDA", 35, 0 },
+    { "mciGetDeviceIDFromElementIDA", 36, 0 },
+    { "mciGetDeviceIDFromElementIDW", 37, 0 },
+    { "mciGetDeviceIDW", 38, 0 },
+    { "mciGetDriverData", 39, 0 },
+    { "mciGetErrorStringA", 40, 0 },
+    { "mciGetErrorStringW", 41, 0 },
+    { "mciGetYieldProc", 42, 0 },
+    { "mciLoadCommandResource", 43, 0 },
+    { "mciSendCommandA", 44, 0 },
+    { "mciSendCommandW", 45, 0 },
+    { "mciSendStringA", 46, 0 },
+    { "mciSendStringW", 47, 0 },
+    { "mciSetDriverData", 48, 0 },
+    { "mciSetYieldProc", 49, 0 },
+    { "midiConnect", 50, 0 },
+    { "midiDisconnect", 51, 0 },
+    { "midiInAddBuffer", 52, 0 },
+    { "midiInClose", 53, 0 },
+    { "midiInGetDevCapsA", 54, 0 },
+    { "midiInGetDevCapsW", 55, 0 },
+    { "midiInGetErrorTextA", 56, 0 },
+    { "midiInGetErrorTextW", 57, 0 },
+    { "midiInGetID", 58, 0 },
+    { "midiInGetNumDevs", 59, 0 },
+    { "midiInMessage", 60, 0 },
+    { "midiInOpen", 61, 0 },
+    { "midiInPrepareHeader", 62, 0 },
+    { "midiInReset", 63, 0 },
+    { "midiInStart", 64, 0 },
+    { "midiInStop", 65, 0 },
+    { "midiInUnprepareHeader", 66, 0 },
+    { "midiOutCacheDrumPatches", 67, 0 },
+    { "midiOutCachePatches", 68, 0 },
+    { "midiOutClose", 69, 0 },
+    { "midiOutGetDevCapsA", 70, 0 },
+    { "midiOutGetDevCapsW", 71, 0 },
+    { "midiOutGetErrorTextA", 72, 0 },
+    { "midiOutGetErrorTextW", 73, 0 },
+    { "midiOutGetID", 74, 0 },
+    { "midiOutGetNumDevs", 75, 0 },
+    { "midiOutGetVolume", 76, 0 },
+    { "midiOutLongMsg", 77, 0 },
+    { "midiOutMessage", 78, 0 },
+    { "midiOutOpen", 79, 0 },
+    { "midiOutPrepareHeader", 80, 0 },
+    { "midiOutReset", 81, 0 },
+    { "midiOutSetVolume", 82, 0 },
+    { "midiOutShortMsg", 83, 0 },
+    { "midiOutUnprepareHeader", 84, 0 },
+    { "midiStreamClose", 85, 0 },
+    { "midiStreamOpen", 86, 0 },
+    { "midiStreamOut", 87, 0 },
+    { "midiStreamPause", 88, 0 },
+    { "midiStreamPosition", 89, 0 },
+    { "midiStreamProperty", 90, 0 },
+    { "midiStreamRestart", 91, 0 },
+    { "midiStreamStop", 92, 0 },
+    { "mixerClose", 93, 0 },
+    { "mixerGetControlDetailsA", 94, 0 },
+    { "mixerGetControlDetailsW", 95, 0 },
+    { "mixerGetDevCapsA", 96, 0 },
+    { "mixerGetDevCapsW", 97, 0 },
+    { "mixerGetID", 98, 0 },
+    { "mixerGetLineControlsA", 99, 0 },
+    { "mixerGetLineControlsW", 100, 0 },
+    { "mixerGetLineInfoA", 101, 0 },
+    { "mixerGetLineInfoW", 102, 0 },
+    { "mixerGetNumDevs", 103, 0 },
+    { "mixerMessage", 104, 0 },
+    { "mixerOpen", 105, 0 },
+    { "mixerSetControlDetails", 106, 0 },
+    { "mmDrvInstall", 107, 0 },
+    { "mmGetCurrentTask", 108, 0 },
+    { "mmTaskBlock", 109, 0 },
+    { "mmTaskCreate", 110, 0 },
+    { "mmTaskSignal", 111, 0 },
+    { "mmTaskYield", 112, 0 },
+    { "mmioAdvance", 113, 0 },
+    { "mmioAscend", 114, 0 },
+    { "mmioClose", 115, 0 },
+    { "mmioCreateChunk", 116, 0 },
+    { "mmioDescend", 117, 0 },
+    { "mmioFlush", 118, 0 },
+    { "mmioGetInfo", 119, 0 },
+    { "mmioInstallIOProcA", 120, 0 },
+    { "mmioInstallIOProcW", 121, 0 },
+    { "mmioOpenA", 122, 0 },
+    { "mmioOpenW", 123, 0 },
+    { "mmioRead", 124, 0 },
+    { "mmioRenameA", 125, 0 },
+    { "mmioRenameW", 126, 0 },
+    { "mmioSeek", 127, 0 },
+    { "mmioSendMessage", 128, 0 },
+    { "mmioSetBuffer", 129, 0 },
+    { "mmioSetInfo", 130, 0 },
+    { "mmioStringToFOURCCA", 131, 0 },
+    { "mmioStringToFOURCCW", 132, 0 },
+    { "mmioWrite", 133, 0 },
+    { "mmsystemGetVersion", 134, 0 },
+    { "sndPlaySoundA", 135, 0 },
+    { "sndPlaySoundW", 136, 0 },
+    { "timeBeginPeriod", 137, 0 },
+    { "timeEndPeriod", 138, 0 },
+    { "timeGetDevCaps", 139, 0 },
+    { "timeGetSystemTime", 140, 0 },
+    { "timeGetTime", 141, 0 },
+    { "timeKillEvent", 142, 0 },
+    { "timeSetEvent", 143, 0 },
+    { "waveInAddBuffer", 144, 0 },
+    { "waveInClose", 145, 0 },
+    { "waveInGetDevCapsA", 146, 0 },
+    { "waveInGetDevCapsW", 147, 0 },
+    { "waveInGetErrorTextA", 148, 0 },
+    { "waveInGetErrorTextW", 149, 0 },
+    { "waveInGetID", 150, 0 },
+    { "waveInGetNumDevs", 151, 0 },
+    { "waveInGetPosition", 152, 0 },
+    { "waveInMessage", 153, 0 },
+    { "waveInOpen", 154, 0 },
+    { "waveInPrepareHeader", 155, 0 },
+    { "waveInReset", 156, 0 },
+    { "waveInStart", 157, 0 },
+    { "waveInStop", 158, 0 },
+    { "waveInUnprepareHeader", 159, 0 },
+    { "waveOutBreakLoop", 160, 0 },
+    { "waveOutClose", 161, 0 },
+    { "waveOutGetDevCapsA", 162, 0 },
+    { "waveOutGetDevCapsW", 163, 0 },
+    { "waveOutGetErrorTextA", 164, 0 },
+    { "waveOutGetErrorTextW", 165, 0 },
+    { "waveOutGetID", 166, 0 },
+    { "waveOutGetNumDevs", 167, 0 },
+    { "waveOutGetPitch", 168, 0 },
+    { "waveOutGetPlaybackRate", 169, 0 },
+    { "waveOutGetPosition", 170, 0 },
+    { "waveOutGetVolume", 171, 0 },
+    { "waveOutMessage", 172, 0 },
+    { "waveOutOpen", 173, 0 },
+    { "waveOutPause", 174, 0 },
+    { "waveOutPrepareHeader", 175, 0 },
+    { "waveOutReset", 176, 0 },
+    { "waveOutRestart", 177, 0 },
+    { "waveOutSetPitch", 178, 0 },
+    { "waveOutSetPlaybackRate", 179, 0 },
+    { "waveOutSetVolume", 180, 0 },
+    { "waveOutUnprepareHeader", 181, 0 },
+    { "waveOutWrite", 182, 0 },
+    { "GetFileVersionInfoA", 183, 1 },
+    { "GetFileVersionInfoByHandle", 184, 1 },
+    { "GetFileVersionInfoExA", 185, 1 },
+    { "GetFileVersionInfoExW", 186, 1 },
+    { "GetFileVersionInfoSizeA", 187, 1 },
+    { "GetFileVersionInfoSizeExA", 188, 1 },
+    { "GetFileVersionInfoSizeExW", 189, 1 },
+    { "GetFileVersionInfoSizeW", 190, 1 },
+    { "GetFileVersionInfoW", 191, 1 },
+    { "VerFindFileA", 192, 1 },
+    { "VerFindFileW", 193, 1 },
+    { "VerInstallFileA", 194, 1 },
+    { "VerInstallFileW", 195, 1 },
+    { "VerLanguageNameA", 196, 1 },
+    { "VerLanguageNameW", 197, 1 },
+    { "VerQueryValueA", 198, 1 },
+    { "VerQueryValueW", 199, 1 },
+};
+
+static INIT_ONCE g_winmmOnce = INIT_ONCE_STATIC_INIT;
+static INIT_ONCE g_versionOnce = INIT_ONCE_STATIC_INIT;
+static HMODULE g_realWinmm = nullptr;
+static HMODULE g_realVersion = nullptr;
+
+static HMODULE LoadRealSystemDll(const wchar_t* dllName) {
+    HMODULE self = nullptr;
+    GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCWSTR>(&LoadRealSystemDll), &self);
+
+    wchar_t sysDir[MAX_PATH]{};
+    const UINT n = GetSystemDirectoryW(sysDir, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return nullptr;
+
+    std::wstring fullPath(sysDir, n);
+    if (!fullPath.empty() && fullPath.back() != L'\\') fullPath.push_back(L'\\');
+    fullPath += dllName;
+
+    HMODULE mod = LoadLibraryW(fullPath.c_str());
+    if (mod == self) {
+        // Guard against accidental self-recursion if the loader resolves to our own image.
+        return nullptr;
+    }
+    return mod;
+}
+
+static void PopulateLib(uint8_t libIndex, HMODULE mod);
+
+static BOOL CALLBACK InitWinmmOnce(PINIT_ONCE, PVOID, PVOID*) {
+    g_realWinmm = LoadRealSystemDll(L"winmm.dll");
+    if (g_realWinmm) PopulateLib(0, g_realWinmm);
+    return TRUE;
+}
+
+static BOOL CALLBACK InitVersionOnce(PINIT_ONCE, PVOID, PVOID*) {
+    g_realVersion = LoadRealSystemDll(L"version.dll");
+    if (g_realVersion) PopulateLib(1, g_realVersion);
+    return TRUE;
+}
+
+}  // namespace
+
+extern "C" void* g_civ6_proxy_ptrs[kProxyCount] = {};
+
+namespace {
+
+static void PopulateLib(uint8_t libIndex, HMODULE mod) {
+    for (size_t i = 0; i < kProxyCount; ++i) {
+        if (kProxySpecs[i].libIndex != libIndex) continue;
+        FARPROC proc = kProxySpecs[i].name
+            ? GetProcAddress(mod, kProxySpecs[i].name)
+            : GetProcAddress(mod, MAKEINTRESOURCEA(kProxySpecs[i].ordinal));
+        if (proc) {
+            InterlockedExchangePointer(&g_civ6_proxy_ptrs[i], reinterpret_cast<void*>(proc));
+        }
+    }
+}
+
+}  // namespace
+
+extern "C" void* ProxyResolveSlot(uint32_t idx) {
+    if (idx >= kProxyCount) return nullptr;
+    if (kProxySpecs[idx].libIndex == 0) {
+        InitOnceExecuteOnce(&g_winmmOnce, InitWinmmOnce, nullptr, nullptr);
+    } else {
+        InitOnceExecuteOnce(&g_versionOnce, InitVersionOnce, nullptr, nullptr);
+    }
+    return g_civ6_proxy_ptrs[idx];
+}
+
+#endif

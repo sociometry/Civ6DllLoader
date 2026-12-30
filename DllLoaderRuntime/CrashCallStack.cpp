@@ -19,6 +19,7 @@
 #include "HookEngine.h"
 #include "SymbolMatch.h"
 #include "../common/Logger.h"
+#include "../common/ProtonCompat.h"
 
 #include <dbghelp.h>
 #include <psapi.h>
@@ -59,6 +60,8 @@ char* g_dest = nullptr;
 CRITICAL_SECTION g_cs;
 bool g_dbghelpReady = false;
 PVOID g_vectoredHandler = nullptr;
+LPTOP_LEVEL_EXCEPTION_FILTER g_prevUnhandledFilter = nullptr;
+bool g_unhandledFilterInstalled = false;
 volatile LONG g_inExceptionLogger = 0;
 HANDLE g_crashLog = INVALID_HANDLE_VALUE;
 
@@ -120,21 +123,32 @@ void LogCrashAddress(const char* what, const void* addr) {
         what, addr, mod, static_cast<unsigned long long>(rva));
 }
 
-LONG CALLBACK VectoredExceptionLogger(EXCEPTION_POINTERS* info) {
-    if (!info || !info->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
+void LogExceptionRecord(const char* source, EXCEPTION_POINTERS* info) {
+    if (!info || !info->ExceptionRecord) return;
     const DWORD code = info->ExceptionRecord->ExceptionCode;
-    if ((code & 0xF0000000u) != 0xC0000000u) return EXCEPTION_CONTINUE_SEARCH;
-    if (InterlockedCompareExchange(&g_inExceptionLogger, 1, 0) != 0)
-        return EXCEPTION_CONTINUE_SEARCH;
-    LogCrashAddress("exception", info->ExceptionRecord->ExceptionAddress);
-    CrashLog("CrashCallStack: exception code=0x%08X tid=%lu flags=0x%X",
-        code, GetCurrentThreadId(), info->ExceptionRecord->ExceptionFlags);
+    if ((code & 0xF0000000u) != 0xC0000000u) return;
+    if (InterlockedCompareExchange(&g_inExceptionLogger, 1, 0) != 0) return;
+    LogCrashAddress(source, info->ExceptionRecord->ExceptionAddress);
+    CrashLog("CrashCallStack: %s code=0x%08X tid=%lu flags=0x%X",
+        source, code, GetCurrentThreadId(), info->ExceptionRecord->ExceptionFlags);
     if (code == EXCEPTION_ACCESS_VIOLATION && info->ExceptionRecord->NumberParameters >= 2) {
         CrashLog("CrashCallStack: access violation type=%llu target=0x%llX",
             static_cast<unsigned long long>(info->ExceptionRecord->ExceptionInformation[0]),
             static_cast<unsigned long long>(info->ExceptionRecord->ExceptionInformation[1]));
     }
     InterlockedExchange(&g_inExceptionLogger, 0);
+}
+
+LONG CALLBACK VectoredExceptionLogger(EXCEPTION_POINTERS* info) {
+    LogExceptionRecord("veh", info);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+LONG WINAPI UnhandledExceptionLogger(EXCEPTION_POINTERS* info) {
+    LogExceptionRecord("unhandled", info);
+    if (g_prevUnhandledFilter && g_prevUnhandledFilter != UnhandledExceptionLogger) {
+        return g_prevUnhandledFilter(info);
+    }
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -238,10 +252,21 @@ int __fastcall Hook_WalkStack(void* self, const void* ctx, FrameCbFn cb, void* u
 }  // namespace
 
 void CrashCallStack::InstallExceptionLogger() {
-    if (g_vectoredHandler) return;
-    g_vectoredHandler = AddVectoredExceptionHandler(1, VectoredExceptionLogger);
-    Logger::Log("CrashCallStack: raw log installed %s",
-        g_vectoredHandler ? "ok" : "failed");
+    if (!g_unhandledFilterInstalled) {
+        g_prevUnhandledFilter = SetUnhandledExceptionFilter(UnhandledExceptionLogger);
+        g_unhandledFilterInstalled = true;
+        Logger::Log("CrashCallStack: unhandled exception logger installed");
+    }
+    // Never install a priority-1 first-chance VEH by default: it fires before Wine/DXVK/VKD3D/game
+    // SEH handlers and calls GetModuleHandleExW (Loader Lock) + blocking file I/O on handled faults.
+    // Opt-in via CIV6_ENABLE_VEH=1 for targeted diagnostics only.
+    if (ProtonCompat::EnvFlagEnabled(L"CIV6_ENABLE_VEH")) {
+        if (!g_vectoredHandler) {
+            g_vectoredHandler = AddVectoredExceptionHandler(1, VectoredExceptionLogger);
+            Logger::Log("CrashCallStack: opt-in VEH installed %s",
+                g_vectoredHandler ? "ok" : "failed");
+        }
+    }
 }
 
 bool CrashCallStack::Init() {

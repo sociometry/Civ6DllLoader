@@ -1,9 +1,11 @@
+#ifdef _WIN32
 #include "pch.h"
+#endif
 #include "NormHash.h"
 
 #include <cstring>
 
-#include "../third_party/hde/hde64.h"
+#include "../third-party/hde/hde64.h"
 
 // 归一化规则与 tools/aobgen.py 的 instruction_mask 完全对齐（判据见 NormHash.h）。
 //

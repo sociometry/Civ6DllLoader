@@ -11,38 +11,13 @@ docs/*
 !docs/MATCH_HANDOVER.md
 !docs/HOOKAPI_SLIMMING.md
 
-# Visual Studio user/cache
-.vs/
-*.user
-*.suo
-*.VC.db
-*.VC.opendb
-*.aps
-
 # Build outputs
-[Dd]ebug/
-[Rr]elease/
-[xX]64/
-[xX]86/
+*.o
 *.obj
-*.pdb
-*.ilk
+*.a
 *.lib
-!DllLoader/resources/
-!DllLoader/resources/*.lib
 *.exp
-*.idb
-*.ipdb
-*.iobj
 *.log
-*.tlog
-*.recipe
-*.lastbuildstate
-
-# MSBuild intermediate folders with hashed names
-*.vcxproj.FileListAbsolute.txt
-*.Build.CppClean.log
-*.unsuccessfulbuild
 
 # Python
 __pycache__/
@@ -51,22 +26,22 @@ __pycache__/
 
 # Local leftovers
 example1.log
-
-# package_release.py 的输出目录（发布包是构建产物，不入版本管理）
 dist/
-
-# 审查报告（本地工作稿，不入版本管理）
 AUDIT_REPORT.md
 
-# third_party：保留 sqlite、hde、lzma；asmjit_src 仅保留 asmjit 子目录，其余不纳入版本管理
-third_party/*
-!third_party/sqlite/
-!third_party/hde/
-!third_party/lzma/
-!third_party/asmjit_src/
-third_party/asmjit_src/*
-!third_party/asmjit_src/asmjit/
-!third_party/asmjit_src/asmjit/x86/
+# third-party：保留 sqlite、hde、lzma、minhook；asmjit_src 仅保留 asmjit 子目录，其余不纳入版本管理
+third-party/*
+!third-party/sqlite/
+!third-party/hde/
+!third-party/lzma/
+!third-party/minhook/
+!third-party/asmjit_src/
+third-party/asmjit_src/*
+!third-party/asmjit_src/asmjit/
+!third-party/asmjit_src/asmjit/x86/
+
+# CMake out-of-tree/in-tree build
+build/
 
 # ---- tools/：默认整目录忽略，只放行下面逐个列出的既有工具 ----
 # 这里放的是本地工具链与一次性脚本，全量纳入版本管理会让临时产物、构建缓存、
@@ -81,31 +56,20 @@ tools/*
 !tools/matchmode.cpp
 !tools/gen_matched.py
 !tools/roundtrip.py
-!tools/hash_selfcheck_build.bat
-!tools/gen_rva_map.py
 !tools/lzma_selftest.c
-!tools/buildcalc.exe
 !tools/buildcalc.cpp
-!tools/demumble.exe
-!tools/rva_to_symbol.exe
 !tools/gen_sdk.py
 !tools/export_materials.py
+!tools/rva_to_symbol.py
 !tools/README.md
 !tools/GameCore.symdb.json
 !tools/CivilizationVI.symdb.json
 !tools/CivilizationVI_DX12.symdb.json
-# rva_to_symbol 工程：放行源码 + 重建所需的构建脚本与内嵌数据；
-# target/（cargo 编译产物，含依赖缓存）沿用全局忽略，不入版本管理。
-!tools/rva_to_symbol/
-tools/rva_to_symbol/*
-!tools/rva_to_symbol/src/
-!tools/rva_to_symbol/data/
-!tools/rva_to_symbol/build.bat
-!tools/rva_to_symbol/Cargo.toml
-!tools/rva_to_symbol/Cargo.lock
+!tools/data/
+tools/data/*
+!tools/data/matched.*.z
 
 # 旧版本符号素材（离线跨版本校验用，体积大不入库）
 tools/materials_old/
 !tools/hash_selfcheck.cpp
-!tools/hash_selfcheck.exe
 !tools/build_gate.py

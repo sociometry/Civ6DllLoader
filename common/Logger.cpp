@@ -4,6 +4,7 @@
 #include <shlobj.h>
 #include <cstdio>
 #include <cstdarg>
+#include <share.h>
 #include <atomic>
 #include <chrono>
 #include <iomanip>

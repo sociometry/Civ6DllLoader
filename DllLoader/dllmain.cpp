@@ -4,7 +4,7 @@
 // by mod-enabled state); always pass through to the real Expansion2 GameCore this session.
 #include "pch.h"
 
-#include <Windows.h>
+#include <windows.h>
 #include "../common/Logger.h"
 #include "../DllLoaderRuntime/ProxyTypes.h"
 #include "ShellBootstrap.h"
@@ -105,6 +105,7 @@ extern "C" {
     }
 }
 
+#ifdef _MSC_VER
 #pragma region ExportRedirectors
 #pragma comment(linker,"/export:??4HksCompilerSettings@@QEAAAEAU0@$$QEAU0@@Z=GameCore_XP2_FinalRelease.??4HksCompilerSettings@@QEAAAEAU0@$$QEAU0@@Z,@1")
 #pragma comment(linker,"/export:??4HksCompilerSettings@@QEAAAEAU0@AEBU0@@Z=GameCore_XP2_FinalRelease.??4HksCompilerSettings@@QEAAAEAU0@AEBU0@@Z,@2")
@@ -265,4 +266,5 @@ extern "C" {
 // 序号不参与——这里的 @155/@156 留空只是让导出表外形与官方一致，不是接口的一部分。
 #pragma comment(linker,"/export:EXP_GetTelemetrySessionHash=GameCore_XP2_FinalRelease.EXP_GetTelemetrySessionHash,@157")
 #pragma endregion
+#endif
 

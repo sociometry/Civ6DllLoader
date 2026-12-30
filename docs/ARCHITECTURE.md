@@ -1685,14 +1685,14 @@ SDK 只用到两个 HookAPI 入口：
   （`LocCreate`/LocDestroy 这类成对接口就是按这条约束设计的）；
 - Debug 配置下会有既存的 `LNK4075` / `LNK4098` 警告，属正常。
 
-### 8.2 third_party 与链接依赖
+### 8.2 third-party 与链接依赖
 
 | 组件 | 用途 | 实际编入的文件 |
 |---|---|---|
-| `third_party/asmjit_src`（+ `asmjit_build` / `asmjit_build_dbg`） | 生成站点 stub（唯一用途；**未**用在别处） | 以 include 路径引用；链接预编译的 `libAsmJit.x64.lib` / `libAsmJit.x64.debug.lib` |
-| `third_party/hde` | MinHook 的长度反汇编器 | `hde64.c`（`NormHash.cpp` 也直接用它） |
-| `third_party/lzma`（LzmaDec） | 解 sidecar 的 `C6XC` LZMA1 流 | `LzmaDec.c` + `LzmaDec.h` |
-| `third_party/sqlite` | runtime 侧读 `Mods.sqlite`（启用 Mod 过滤） | `sqlite3.c` + `sqlite3.h` |
+| `third-party/asmjit_src`（+ `asmjit_build` / `asmjit_build_dbg`） | 生成站点 stub（唯一用途；**未**用在别处） | 以 include 路径引用；链接预编译的 `libAsmJit.x64.lib` / `libAsmJit.x64.debug.lib` |
+| `third-party/hde` | MinHook 的长度反汇编器 | `hde64.c`（`NormHash.cpp` 也直接用它） |
+| `third-party/lzma`（LzmaDec） | 解 sidecar 的 `C6XC` LZMA1 流 | `LzmaDec.c` + `LzmaDec.h` |
+| `third-party/sqlite` | runtime 侧读 `Mods.sqlite`（启用 Mod 过滤） | `sqlite3.c` + `sqlite3.h` |
 | 预编译 MinHook | 站点与 exe 域钩子的实际挂钩实现 | `DllLoader/resources/libMinHook.x64.lib`（**仓库里只有头文件 + lib，没有 `hook.c`**） |
 
 > 注：MinHook 的行为（`MH_EnableHook` 的线程冻结语义、跳板构造、"已 disabled 时不碰目标内存"）

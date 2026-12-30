@@ -12,7 +12,7 @@
 #include <optional>
 #include <string>
 
-#include <Windows.h>
+#include <windows.h>
 
 #include "LoaderCore.h"        // LoaderCore::PluginCategory
 

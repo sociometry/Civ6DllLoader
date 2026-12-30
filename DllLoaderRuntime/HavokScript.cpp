@@ -1,5 +1,5 @@
 #include "pch.h"
-#include <Windows.h>
+#include <windows.h>
 #include <string>
 #include <vector>
 #include "HavokScript.h"

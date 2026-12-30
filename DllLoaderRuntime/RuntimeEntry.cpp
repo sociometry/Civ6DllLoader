@@ -15,11 +15,13 @@
 
 #include "pch.h"
 
+#include <atomic>
 #include <cwctype>
 #include <string>
 
 #include "../common/LoaderProtocol.h"
 #include "LoaderCore.h"
+#include "HookEngine.h"
 #include "LoaderHooks.h"
 #include "CrashCallStack.h"
 #include "LoaderUpdate.h"
@@ -27,6 +29,7 @@
 #include "../common/Logger.h"
 #include "../common/Profiler.h"
 #include "Runtime.h"
+#include "MinHook.h"
 #include "SymbolMatch.h"
 #include "ImageAddress.h"
 #include "UiInject.h"
@@ -36,12 +39,17 @@
 #include "Localization.h"
 #include "BootGuard.h"
 #include "MatchSplash.h"
+#include "PristineImage.h"
+#include "../common/ProtonCompat.h"
 
 namespace {
 
 // ---- 工作线程共享状态（匿名命名空间，避免与 LoaderCore 命名空间符号冲突）----
 
-HMODULE g_runtimeModule = nullptr;               // 本模块句柄（DllMain 休眠检测通过后设置）
+HMODULE g_runtimeModule = nullptr;               // 本模块句柄（Civ6DllLoader.runtime.dll，持 RCDATA 102/103/104）
+HMODULE g_proxyModule = nullptr;                 // 代理模块句柄（winmm.dll；用于卸载改名）
+std::atomic<bool> g_stageAStarted{ false };      // 防止 Stage A 重复执行
+bool g_synchronousStageA = false;                // TRUE = 经 EXE AddressOfEntryPoint 主线程同步启动
 
 // 取模块所在目录（去掉文件名部分）。失败返回空串。
 std::wstring ModuleDirectory(HMODULE hModule) {
@@ -90,6 +98,17 @@ bool ProcessExeIsGame() {
     return name.compare(name.size() - ext.size(), ext.size(), ext) == 0;
 }
 
+bool IsLegacyMonolithicProxyName(HMODULE hModule) {
+    wchar_t buf[MAX_PATH * 4]{};
+    const DWORD len = GetModuleFileNameW(hModule, buf, static_cast<DWORD>(std::size(buf)));
+    if (len == 0 || len >= std::size(buf)) return false;
+    std::wstring name(buf, len);
+    const size_t slash = name.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) name.erase(0, slash + 1);
+    for (wchar_t& ch : name) ch = static_cast<wchar_t>(towlower(ch));
+    return name == L"winmm.dll" || name == L"version.dll";
+}
+
 // 休眠检测：**两个条件同时成立**才启动 Loader：
 //   1) 自身父目录 == 进程 exe 父目录（winmm.dll / 旧 version.dll 代理安装形态）；
 //   2) 拉起本模块的进程就是游戏本体（CivilizationVI*.exe）。
@@ -128,6 +147,12 @@ __declspec(noinline) static bool WorkerMainBody() {
     // 1) 日志先行：后面的"改名 → 自更新"都要写日志，而 Logger::Init 原本埋在 InitEarly
     //    里，挪早一步。InitEarly 里还会再 Init 一次（append），只是多一行，无害。
     Logger::Init(L"Civ6DllLoader_Loader.log");
+    Logger::Log("StageA: bootstrap mode=%s (singleThreadSkipFreeze=%d)",
+        g_synchronousStageA ? "sync-entry-point" : "async-worker-thread",
+        MH_GetSkipThreadFreeze() ? 1 : 0);
+    if (const char* wineVer = ProtonCompat::WineVersion()) {
+        Logger::Log("WorkerMain: running under Wine/Proton (%s)", wineVer);
+    }
     CrashCallStack::InstallExceptionLogger();
 
     // 1.1) 旧代理名迁移（通道②）：本模块若仍以历史代理名 version.dll 装着，就在这里把自己
@@ -210,45 +235,62 @@ __declspec(noinline) static bool WorkerMainBody() {
         CfgIni::EnsureExists();
     }
 
-    // 2) hook 安装（LoadDLL / UnloadDLL；失败静默降级）
+    // Batch all Stage A HookSite installations (CrashCallStack, ScriptBridge, Global plugins)
+    // into a single MH_ApplyQueued() transaction instead of N per-hook SuspendThread freezes.
     {
-        PROFILE_SCOPE("LoaderHooks::InstallAll");
-        if (!LoaderHooks::InstallAll()) {
-            Logger::Warn("hook 安装降级");
+        HookEngine::HookBatchScope stageABatch;
+
+        // 2) hook 安装（LoadDLL / UnloadDLL；失败静默降级）
+        {
+            PROFILE_SCOPE("LoaderHooks::InstallAll");
+            if (!LoaderHooks::InstallAll()) {
+                Logger::Warn("hook 安装降级");
+            }
+        }
+
+        // 2.2) 崩溃对话框 Call Stack 增强（失败静默降级）
+        {
+            PROFILE_SCOPE("CrashCallStack::Init");
+            if (!CrashCallStack::Init()) {
+                Logger::Warn("CrashCallStack 降级");
+            }
+        }
+
+        // 2.5) FrontEnd UI 注入 hook（失败静默降级）
+        {
+            PROFILE_SCOPE("UiInject::Install");
+            if (!UiInject::Install()) {
+                Logger::Warn("FrontEnd UI 注入 hook 降级");
+            }
+        }
+
+        // 3.5) Loader 自身的 Lua 接口（DllLoader 表）。必须在 LoadPluginsOf 之前：
+        //      它对所有 thread 生效，且不依赖是否有插件。
+        {
+            PROFILE_SCOPE("ScriptBridge::EnsureLoaderLuaGlobalsInstalled");
+            ScriptBridge::EnsureLoaderLuaGlobalsInstalled();
+        }
+
+        // Pre-warm GetMainLuaState AOB anchor while PristineImage is already loaded and .text
+        // has zero hooks, preventing a 21 MB PristineImage reload at the Main Menu.
+        {
+            PROFILE_SCOPE("ScriptBridge::PrewarmMainLuaState");
+            (void)ScriptBridge::GetMainLuaStateImpl();
+        }
+
+        // 4) 阶段 A：加载启用 Mod 的 Global 插件（仅此一次；运行期不重查，开关 mod 重启生效）
+        //    ENABLE_GLOBAL=false 只跳过插件加载，Loader 自身的钩子/UI 注入/自更新照常。
+        if (CfgIni::ReadGlobalEnabled()) {
+            PROFILE_SCOPE("LoadPluginsOf(Global)");
+            LoaderCore::LoadPluginsOf(LoaderCore::PluginCategory::Global);
+        } else {
+            Logger::Log("WorkerMain: ENABLE_GLOBAL=false; Global plugins not loaded");
         }
     }
 
-    // 2.2) 崩溃对话框 Call Stack 增强（失败静默降级）
-    {
-        PROFILE_SCOPE("CrashCallStack::Init");
-        if (!CrashCallStack::Init()) {
-            Logger::Warn("CrashCallStack 降级");
-        }
-    }
-
-    // 2.5) FrontEnd UI 注入 hook（失败静默降级）
-    {
-        PROFILE_SCOPE("UiInject::Install");
-        if (!UiInject::Install()) {
-            Logger::Warn("FrontEnd UI 注入 hook 降级");
-        }
-    }
-
-    // 3.5) Loader 自身的 Lua 接口（DllLoader 表）。必须在 LoadPluginsOf 之前：
-    //      它对所有 thread 生效，且不依赖是否有插件。
-    {
-        PROFILE_SCOPE("ScriptBridge::EnsureLoaderLuaGlobalsInstalled");
-        ScriptBridge::EnsureLoaderLuaGlobalsInstalled();
-    }
-
-    // 4) 阶段 A：加载启用 Mod 的 Global 插件（仅此一次；运行期不重查，开关 mod 重启生效）
-    //    ENABLE_GLOBAL=false 只跳过插件加载，Loader 自身的钩子/UI 注入/自更新照常。
-    if (CfgIni::ReadGlobalEnabled()) {
-        PROFILE_SCOPE("LoadPluginsOf(Global)");
-        LoaderCore::LoadPluginsOf(LoaderCore::PluginCategory::Global);
-    } else {
-        Logger::Log("WorkerMain: ENABLE_GLOBAL=false; Global plugins not loaded");
-    }
+    // Release cached on-disk executable image & .text section bytes (~36.8 MB) once Stage A hooks
+    // and Global plugins are loaded; GetSectionByRva() reloads lazily if ever needed again.
+    PristineImage::Reset(ImageAddress::IdentifyExecutable());
 
     // 阶段 A 收尾：先结束总计时，再打汇总 —— 否则 total 里不含汇总本身的耗时。
     Profiler::End("WorkerMain(total)", profTotal);
@@ -287,16 +329,21 @@ static std::wstring GameRootFromExe(const std::wstring& exePath) {
     return dir;
 }
 
-DWORD WINAPI WorkerMain(LPVOID) {
+__declspec(noinline) static bool RunStageASeh() {
     __try {
-        WorkerMainBody();
+        return WorkerMainBody();
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         // 此时 Logger 可能还没 Init（InitEarly 就崩了），Logger::Error 会因无文件句柄
         // 而只走 OutputDebugString —— 这正是想要的行为，绝不在这里再碰磁盘。
         Logger::Error("WorkerMain: 启动序列崩溃 code=0x%08X，已拦截，"
                       "本次会话降级继续（Loader 部分功能不可用）",
             GetExceptionCode());
+        return false;
     }
+}
+
+DWORD WINAPI WorkerMain(LPVOID) {
+    RunStageASeh();
     return 0;
 }
 
@@ -307,11 +354,44 @@ HMODULE LoaderCore::RuntimeModuleHandle() {
     return g_runtimeModule;
 }
 
+HMODULE LoaderCore::ProxyModuleHandle() {
+    return g_proxyModule ? g_proxyModule : g_runtimeModule;
+}
+
+// Thin winmm.dll proxy entry point: runs Stage A synchronously on the main thread
+// at EXE AddressOfEntryPoint (outside Loader Lock, before WinMain/DXVK/VKD3D/TBB).
+// When singleThreaded != FALSE, MinHook skips SuspendThread freezes during Stage A.
+extern "C" __declspec(dllexport) BOOL WINAPI Civ6Loader_InitStageA(HMODULE proxyModule, BOOL singleThreaded) {
+    if (g_stageAStarted.exchange(true, std::memory_order_acq_rel)) {
+        return TRUE;
+    }
+    if (proxyModule) {
+        g_proxyModule = proxyModule;
+    }
+    g_synchronousStageA = (singleThreaded != FALSE);
+    struct SkipFreezeGuard {
+        bool active;
+        explicit SkipFreezeGuard(bool enable) : active(enable) {
+            if (active) MH_SetSkipThreadFreeze(TRUE);
+        }
+        ~SkipFreezeGuard() {
+            if (active) MH_SetSkipThreadFreeze(FALSE);
+        }
+    } skipFreezeGuard(singleThreaded != FALSE);
+    return RunStageASeh() ? TRUE : FALSE;
+}
+
 // 符号匹配：加载 sidecar + 为三个映像（当前 exe / 另一个 exe 变体 / GameCore XP2）
 // 各建一张矫正表。必须在自更新之后、任何实际功能（hook、UI、插件）之前跑完。
 // 匹配期间挂起其他线程，结束后由调用方决定是否"存好缓存就退出"。
 bool LoaderCore::InitSymbolMatch() {
-    if (!SymbolMatch::Init(g_runtimeModule)) {
+    const HookImageId exeImage = ImageAddress::IdentifyExecutable();
+    const std::wstring exePath = SelfImagePath();
+    const std::wstring gameRoot = GameRootFromExe(exePath);
+    const std::wstring gcPath = gameRoot + L"\\DLC\\Expansion2\\Binaries\\Win64\\GameCore_XP2_FinalRelease.dll";
+
+    if (!SymbolMatch::Init(g_runtimeModule, static_cast<uint32_t>(exeImage),
+            exePath.c_str(), gcPath.c_str())) {
         Logger::Error("InitSymbolMatch: SymbolMatch::Init 失败（sidecar 缺失，继续）");
         return false;
     }
@@ -319,7 +399,6 @@ bool LoaderCore::InitSymbolMatch() {
     // 当前 exe（DX11/DX12）若有对应模块，先建档，供插件按旧 exe RVA 矫正。
     // 缺模块 / 建档失败一律 fail-closed：该映像的 ResolveByRva/ResolveByName 返回 nullptr，
     // 不回退原 RVA（原 RVA 在更新后本就是错的）——所以这几种情况必须留下醒目日志。
-    const HookImageId exeImage = ImageAddress::IdentifyExecutable();
     Logger::Log("InitSymbolMatch: exe variant=%s (image=%u)",
         exeImage == kHookImageExeDx11 ? "DX11" :
             (exeImage == kHookImageExeDx12 ? "DX12" : "unknown"),
@@ -336,27 +415,16 @@ bool LoaderCore::InitSymbolMatch() {
         return false;
     }
 
-    // 三张表都在这里建完：当前 exe 变体、另一个 exe 变体、GameCore(XP2)。
-    //
-    // 一律**读磁盘文件**而不是已加载模块：MinHook 会把被 hook 的函数入口写成 5 字节
-    // jmp，其他 mod 也可能打补丁；拿这种内存算 AOB/头哈希，扫到的不是原版字节。
-    const std::wstring exePath = SelfImagePath();
-    const std::wstring gameRoot = GameRootFromExe(exePath);
-    const std::wstring dx11Path = gameRoot + L"\\Base\\Binaries\\Win64Steam\\CivilizationVI.exe";
-    const std::wstring dx12Path = gameRoot + L"\\Base\\Binaries\\Win64Steam\\CivilizationVI_DX12.exe";
-    const std::wstring gcPath = gameRoot + L"\\DLC\\Expansion2\\Binaries\\Win64\\GameCore_XP2_FinalRelease.dll";
-
+    // 只为当前进程实际会用到的两张映像建表：当前 exe 变体 + GameCore(XP2)。
+    // 跳过另一套未运行的 DX 变体（例如 DX11 进程不再读取/映射 266 MB 的 CivilizationVI_DX12.exe）。
     struct Job { const wchar_t* path; HookImageId id; const char* label; };
     const Job jobs[] = {
-        { exePath.c_str(),  exeImage, "exe(current)" },
-        { (exeImage == kHookImageExeDx11 ? dx12Path : dx11Path).c_str(),
-          (exeImage == kHookImageExeDx11 ? kHookImageExeDx12 : kHookImageExeDx11),
-          "exe(other-variant)" },
-        { gcPath.c_str(), kHookImageGameCoreXP2, "GameCore(XP2)" },
+        { exePath.c_str(), exeImage, "exe(current)" },
+        { gcPath.c_str(),  kHookImageGameCoreXP2, "GameCore(XP2)" },
     };
 
     // 挂起/恢复由 SymbolMatch 内部按需处理：它先算 pdata 指纹、比对缓存头，**确认这个
-    // 映像真的要跑跨版本管线**之后才挂起其他线程，跑完立刻恢复。所以热启动（三份缓存
+    // 映像真的要跑跨版本管线**之后才挂起其他线程，跑完立刻恢复。所以热启动（两份缓存
     // 全命中）完全不挂起，冷启动也只在该映像真正匹配的那段时间挂起。
     bool allOk = true;
     for (const Job& j : jobs) {
@@ -377,6 +445,7 @@ bool LoaderCore::InitSymbolMatch() {
                 j.label, static_cast<unsigned>(j.id));
         }
     }
+    SymbolMatch::CompactAfterInit(static_cast<uint32_t>(exeImage));
     return allOk;
 }
 
@@ -394,12 +463,16 @@ void LoaderCore::InitEarly() {
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
-        // 休眠检测：自身位于游戏 exe 目录、且宿主进程是 CivilizationVI*.exe 时才启动工作线程；
-        // 其它任何加载场合（别的进程加载了这份代理 DLL、开发中直接 LoadLibrary）都直接休眠。
+        g_runtimeModule = hModule;
+        // Split-proxy architecture (default on Linux/Proton): when loaded as
+        // Civ6DllLoader.runtime.dll by the thin winmm.dll proxy, do NOT spawn an async
+        // WorkerMain thread here; wait for synchronous Civ6Loader_InitStageA() at EXE entry.
+        if (!IsLegacyMonolithicProxyName(hModule)) {
+            return TRUE;
+        }
+        // Legacy monolithic fallback (Windows single-DLL winmm.dll / version.dll):
         const wchar_t* sleepWhy = nullptr;
         if (!LoadedFromExeDirectory(hModule, &sleepWhy)) {
-            // 此时 Logger 还没 Init（它由工作线程创建），写不了日志文件，只能靠 DebugView：
-            // 排查"loader 明明装了却没生效"时，先在 DebugView 里搜 [Civ6DllLoader] sleeping。
             std::wstring msg = L"[Civ6DllLoader] sleeping: ";
             msg += sleepWhy;
             msg += L" | module=";
@@ -407,11 +480,15 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
             OutputDebugStringW(msg.c_str());
             return TRUE;
         }
-        g_runtimeModule = hModule;
-        HANDLE hThread = CreateThread(nullptr, 0, WorkerMain, nullptr, 0, nullptr);
-        if (hThread) CloseHandle(hThread);  // 不等待
+        g_proxyModule = hModule;
+        if (!g_stageAStarted.exchange(true, std::memory_order_acq_rel)) {
+            g_synchronousStageA = false;
+            HANDLE hThread = CreateThread(nullptr, 0, WorkerMain, nullptr, 0, nullptr);
+            if (hThread) CloseHandle(hThread);  // 不等待
+        }
     } else if (reason == DLL_PROCESS_DETACH) {
         g_runtimeModule = nullptr;
+        g_proxyModule = nullptr;
     }
     return TRUE;
 }

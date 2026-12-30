@@ -3,7 +3,7 @@
 import argparse, os, struct, sys, zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DATA_DIR = os.path.join(HERE, 'rva_to_symbol', 'data')
+DATA_DIR = os.path.join(HERE, 'data')
 TMP = os.path.join(os.path.dirname(HERE), '_tmp')
 IMAGES = [
     ('dx11',     'map_dx11.tsv', 'matched.dx11.z'),

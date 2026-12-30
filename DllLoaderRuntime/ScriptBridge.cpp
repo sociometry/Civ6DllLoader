@@ -1,7 +1,7 @@
 #include "pch.h"
 #include "ScriptBridge.h"
 
-#include <Windows.h>
+#include <windows.h>
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -22,6 +22,7 @@
 #include "Localization.h"
 #include "../common/ModScan.h"   // WideToNarrow（跨 Lua 边界只走 UTF-8）
 #include "PatchRegistry.h"
+#include "PristineImage.h"
 #include "SymbolMatch.h"
 #include "PluginBoundary.h"
 #include "PluginDomain.h"
@@ -29,6 +30,7 @@
 #include "PluginTableAccess.h"
 #include "ProxyTypes.h"
 #include "Runtime.h"
+#include "SafeProbe.h"
 #include "AddressResolve.h"
 #include "TeardownWindow.h"
 #include "HookEngine.h"        // InstallLoaderDetourOnSite
@@ -176,7 +178,7 @@ ProxyTypes::RegisterScriptDataForUI g_origRegisterScriptDataForUI = nullptr;
     do { \
         if (!ValidateLuaState((L), #fnPtr)) return; \
         if (!(fnPtr)) { WarnHksImportMissing(#fnPtr); return; } \
-        return (fnPtr)(reinterpret_cast<hks::lua_State*>(L), __VA_ARGS__); \
+        return (fnPtr)(reinterpret_cast<hks::lua_State*>(L) __VA_OPT__(,) __VA_ARGS__); \
     } while (0)
 
 #define HKS_GUARD_RET0(fnPtr, fallback, L) \
@@ -264,25 +266,21 @@ void* WithManagerDetourTable[kMaxPushHooks] = {
 // ==== GameEventReadPtrSafe ====
 // ---- SEH 保护的内存读取 / 调用（无 C++ 对象，允许 __try） ----
 static void* GameEventReadPtrSafe(const void* base, size_t offset) {
+    if (!base) return nullptr;
     void* value = nullptr;
-    __try {
-        value = *reinterpret_cast<void* const*>(static_cast<const char*>(base) + offset);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return nullptr;
-    }
+    if (!SafeProbe::TryReadPtr(static_cast<const char*>(base) + offset, &value)) return nullptr;
     return value;
 }
 
 // ==== GameEventReadInt32Safe ====
 static int32_t GameEventReadInt32Safe(const void* addr) {
     int32_t value = 0;
-    __try {
-        value = *reinterpret_cast<const int32_t*>(addr);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return 0;
-    }
+    if (!SafeProbe::TryReadInt32(addr, &value)) return 0;
     return value;
 }
+
+static std::atomic<bool> g_gameCoreSlotPrewarmed{false};
+static std::atomic<bool> g_mainLuaStatePrewarmed{false};
 
 // ==== GetCurrentGameSlot ====
 // ms_pkCurrentGame 的 .data 槽地址（命中地址按代缓存，重载后 Contains 失效自动重扫）。
@@ -291,8 +289,12 @@ static void* GetCurrentGameSlot() {
             !ImageAddress::Contains(kHookImageGameCoreXP2, g_gameEventContainerHit)) {
         g_gameEventContainerHit = AddressResolve::ResolveByPatternCore(kHookImageGameCoreXP2,
             kGameEventCurrentGamePattern, kSectionText, 1);
+        if (g_gameCoreSlotPrewarmed.load(std::memory_order_acquire)) {
+            PristineImage::Reset(kHookImageGameCoreXP2);
+        }
         if (!g_gameEventContainerHit) return nullptr;
     }
+    g_gameCoreSlotPrewarmed.store(true, std::memory_order_release);
     const int32_t disp = GameEventReadInt32Safe(
         static_cast<const char*>(g_gameEventContainerHit) + 3);
     if (disp == 0) return nullptr;
@@ -340,12 +342,16 @@ void* GetMainLuaStateImpl() {
         }
         if (!slot) {
             void* hit = AddressResolve::ResolveByPatternCore(image, kLuaSingletonPattern, kSectionText, 1);
+            if (g_mainLuaStatePrewarmed.load(std::memory_order_acquire)) {
+                PristineImage::Reset(image);
+            }
             if (hit) {
                 g_mainLuaStateHit = hit;
                 const int32_t disp = GameEventReadInt32Safe(static_cast<const char*>(hit) + 3);
                 if (disp != 0) slot = static_cast<char*>(hit) + 7 + disp;
             }
         }
+        g_mainLuaStatePrewarmed.store(true, std::memory_order_release);
         if (!slot) continue;
         void* singleton = GameEventReadPtrSafe(slot, 0);
         if (!singleton) continue;
@@ -496,26 +502,42 @@ static bool GameEventInvokeLuaImpl(const char* name, GameEventPushFn pushFn,
     bool released = false;           // Release【正常返回】——只有这种情况才必须取回
     bool lockFaulted = false;        // 取放锁调用本身异常：锁状态未知
     if (eu) {
-        __try {
-            engineVtable = *reinterpret_cast<void***>(eu);
-            had = reinterpret_cast<bool(__fastcall*)(void*)>(engineVtable[6])(eu); // HasGameCoreLock
-            if (had) {
-                reinterpret_cast<void(__fastcall*)(void*)>(engineVtable[7])(eu);   // Release
-                released = true;
-            }
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            const DWORD code = GetExceptionCode();
-            if (had) {
-                // HasGameCoreLock 已返回 true，Release 是否真的生效无法判定。这里不盲目取回
-                // （在仍持锁时调 GetGameCoreLock 可能自死锁），但必须醒目留痕。
-                Logger::Log("GameEvent: Release faulted code=0x%08X name=%s "
-                            "- GameCore lock state UNKNOWN", code, name);
-            } else {
-                Logger::Log("GameEvent: lock protocol fault code=0x%08X name=%s", code, name);
-            }
+        void* vtRaw = nullptr;
+        if (!SafeProbe::TryReadPtr(eu, &vtRaw) || !vtRaw) {
+            Logger::Log("GameEvent: EngineUtility vtable unreadable name=%s", name);
             lockFaulted = true;
-            had = false;
             eu = nullptr;
+        } else {
+            engineVtable = static_cast<void**>(vtRaw);
+            void* fnHas = nullptr;
+            void* fnRel = nullptr;
+            if (!SafeProbe::TryReadPtr(&engineVtable[6], &fnHas) || !fnHas ||
+                !SafeProbe::TryReadPtr(&engineVtable[7], &fnRel) || !fnRel) {
+                Logger::Log("GameEvent: EngineUtility lock slots unreadable name=%s", name);
+                lockFaulted = true;
+                eu = nullptr;
+            } else {
+                __try {
+                    had = reinterpret_cast<bool(__fastcall*)(void*)>(fnHas)(eu); // HasGameCoreLock
+                    if (had) {
+                        reinterpret_cast<void(__fastcall*)(void*)>(fnRel)(eu);   // Release
+                        released = true;
+                    }
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                    const DWORD code = GetExceptionCode();
+                    if (had) {
+                        // HasGameCoreLock 已返回 true，Release 是否真的生效无法判定。这里不盲目取回
+                        // （在仍持锁时调 GetGameCoreLock 可能自死锁），但必须醒目留痕。
+                        Logger::Log("GameEvent: Release faulted code=0x%08X name=%s "
+                                    "- GameCore lock state UNKNOWN", code, name);
+                    } else {
+                        Logger::Log("GameEvent: lock protocol fault code=0x%08X name=%s", code, name);
+                    }
+                    lockFaulted = true;
+                    had = false;
+                    eu = nullptr;
+                }
+            }
         }
     }
     if (lockFaulted) {
@@ -892,6 +914,10 @@ void EnsureScriptHooksInstalled() {
     lock_guard<std::recursive_mutex> lock(LoaderCore::LifecycleMutex());
     if (!IsGameCorePhaseReady()) return;
 
+    // Pre-warm GameCore current-game slot AOB before GameCore plugins hook .text
+    // and before LoaderHooks resets PristineImage(kHookImageGameCoreXP2).
+    (void)GetCurrentGameSlot();
+
     if (!g_scriptGlobals.empty()) {
         void* target = ResolveCurrentGameCoreByName("GameCore::Lua::Utility::RegisterScriptData");
         if (!target) {
@@ -1199,7 +1225,7 @@ int __fastcall lGetLoaderUserMods(void* L) {
 //   errCode 0 且 ok=false = 当前不是以 winmm.dll 身份运行（开发期），不是系统错误。
 int __fastcall lUninstallLoader(void* L) {
     DWORD err = 0;
-    const bool ok = LoaderUsage::UninstallSelf(LoaderCore::RuntimeModuleHandle(), err);
+    const bool ok = LoaderUsage::UninstallSelf(LoaderCore::ProxyModuleHandle(), err);
     LuaPushBooleanImpl(L, ok);
     LuaPushIntegerImpl(L, static_cast<int>(err));
     return 2;

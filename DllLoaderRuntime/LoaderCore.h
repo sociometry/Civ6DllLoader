@@ -39,11 +39,11 @@ bool InitSymbolMatch();
 // 符号表已由 InitSymbolMatch 建好。
 void InitEarly();
 
-// Loader 自身模块句柄（winmm.dll；旧安装可能是 version.dll）。实现于 RuntimeEntry.cpp。
-// 用途：读自身内嵌资源（`UiInject::ExtractResources`）。插件扫描已不再以它为锚
-//（内容根与调用方无关，见 ModScan::CollectScanRoots）。
-// 返回 0 表示尚未初始化（DllMain 休眠检测未通过，理论不会走到扫描）。
+// Loader 自身模块句柄（Civ6DllLoader.runtime.dll；用于读自身内嵌资源 RCDATA 102/103/104）。
 HMODULE RuntimeModuleHandle();
+
+// 代理模块句柄（exe 目录的 winmm.dll；单文件旧形态下与 RuntimeModuleHandle 相同；用于卸载自改名）。
+HMODULE ProxyModuleHandle();
 
 // 交给插件的引导结构（实现于 HookLoaderApi.cpp）。
 // 插件在 OnLoad 里用它的 Query 按名字把本模块私有的 HookAPI 表填满，之后照旧 api->Xxx(...)。

@@ -5,8 +5,8 @@
 // 裸 C6SD 也可直通（旁路文件）。
 102 RCDATA "Civ6DllLoader.symdb.bin.xp"
 // FrontEnd UI 注入资源（UiInject.cpp 读取；103=lua / 104=xml）
-103 RCDATA "Resources\\Civ6DllLoader_FrontEndUI.lua"
-104 RCDATA "Resources\\Civ6DllLoader_FrontEndUI.xml"
+103 RCDATA "Resources/Civ6DllLoader_FrontEndUI.lua"
+104 RCDATA "Resources/Civ6DllLoader_FrontEndUI.xml"
 
 // 安装与更新只读取本资源，不执行候选的 DllMain/TLS/导出。
 #include "../common/LoaderVersion.h"

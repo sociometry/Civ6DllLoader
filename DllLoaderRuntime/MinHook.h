@@ -177,6 +177,12 @@ extern "C" {
     // Applies all queued changes in one go.
     MH_STATUS WINAPI MH_ApplyQueued(VOID);
 
+    // Controls whether MinHook freezes other threads during hook enable/disable.
+    // ONLY enable during strictly single-threaded synchronous bootstrap (e.g. EXE entry point
+    // before WinMain spawns worker/GPU threads). Must be reset to FALSE before resuming normal execution.
+    VOID WINAPI MH_SetSkipThreadFreeze(BOOL skip);
+    BOOL WINAPI MH_GetSkipThreadFreeze(VOID);
+
     // Translates the MH_STATUS to its name as a string.
     const char * WINAPI MH_StatusToString(MH_STATUS status);
 

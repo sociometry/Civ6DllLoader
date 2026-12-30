@@ -1,0 +1,13 @@
+#pragma code_page(65001)
+#include "../common/LoaderVersion.h"
+
+// Embed the 12-byte Civ6DllLoader version stamp (RCDATA 105) so tools and
+// ShellBootstrap identify winmm.dll as Civ6DllLoader without loading the 10 MB runtime.
+CIV6_DLL_LOADER_VERSION_RESOURCE_ID RCDATA
+BEGIN
+    CIV6_DLL_LOADER_VERSION_MAGIC,
+    CIV6_DLL_LOADER_VERSION_FORMAT,
+    CIV6_DLL_LOADER_VERSION_MAJOR,
+    CIV6_DLL_LOADER_VERSION_MINOR,
+    CIV6_DLL_LOADER_VERSION_PATCH
+END

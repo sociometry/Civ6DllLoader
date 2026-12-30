@@ -14,11 +14,28 @@
 """
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
+
+
+def default_buildcalc():
+    env_p = os.environ.get("CIV6_BUILDCALC")
+    if env_p and os.path.isfile(env_p):
+        return env_p
+    parent = os.path.dirname(ROOT)
+    for d in (
+        os.path.join(ROOT, "build", "tools"),
+        os.path.join(parent, "build", "Civ6DllLoader-tools", "tools"),
+        HERE,
+    ):
+        cand = os.path.join(d, "buildcalc")
+        if os.path.isfile(cand):
+            return cand
+    return shutil.which("buildcalc") or os.path.join(parent, "build", "Civ6DllLoader-tools", "tools", "buildcalc")
 
 STEAM = r"E:\SteamLibrary\steamapps\common\Sid Meier's Civilization VI"
 MODULES = {
@@ -96,9 +113,9 @@ def main():
     ap = argparse.ArgumentParser(description="往返一致性测试")
     ap.add_argument("--forward", required=True, help="正向 --dump 产物（旧->新）")
     ap.add_argument("--module", default="gamecore", choices=list(MODULES), help="模块")
-    ap.add_argument("--buildcalc", default=os.path.join(HERE, "buildcalc.exe"),
+    ap.add_argument("--buildcalc", default=default_buildcalc(),
                     help="容器构建 helper")
-    ap.add_argument("--matcher", default=os.path.join(HERE, "buildcalc.exe"),
+    ap.add_argument("--matcher", default=default_buildcalc(),
                     help="匹配器（matchmode 编出来的）")
     ap.add_argument("--rev-container", default=None, help="反向容器路径（默认 _tmp/roundtrip_<模块>.xp）")
     ap.add_argument("--refresh", action="store_true", help="强制重建反向容器")

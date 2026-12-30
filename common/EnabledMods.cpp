@@ -1,7 +1,7 @@
 #include "pch.h"
 #include "EnabledMods.h"
 #include "Logger.h"
-#include "../third_party/sqlite/sqlite3.h"
+#include "../third-party/sqlite/sqlite3.h"
 
 #include <algorithm>
 #include <filesystem>

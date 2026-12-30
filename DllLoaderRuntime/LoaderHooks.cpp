@@ -15,8 +15,11 @@
 
 #include "LoaderHooks.h"
 #include "LoaderCore.h"
+#include "HookEngine.h"
 #include "ImageAddress.h"
+#include "PristineImage.h"
 #include "Runtime.h"
+#include "SafeProbe.h"
 #include "ConfigIni.h"
 #include "../common/Logger.h"
 #include "../common/ModScan.h"
@@ -98,13 +101,11 @@ wchar_t g_officialPath[260] = {};  // Loader 自有缓冲：官方 GameCore 绝�
 
 static bool ReadEngineModule(HMODULE& module) {
     module = nullptr;
-    __try {
-        if (!g_engineModuleSlot) return false;
-        module = *g_engineModuleSlot;
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    if (!g_engineModuleSlot) return false;
+    void* val = nullptr;
+    if (!SafeProbe::TryReadPtr(g_engineModuleSlot, &val)) return false;
+    module = static_cast<HMODULE>(val);
+    return true;
 }
 
 // 进程 exe 所在目录（去文件名段）。失败返回空串。
@@ -338,12 +339,17 @@ static char __fastcall LoadDllDetour(wchar_t* Path) {
         Logger::Log("LoadDLL: no confirmed GameCore module; plugins not loaded");
         return result;
     }
-    if (LoaderCore::InitializeGameCorePhase()) {
-        // 用上面那份候选列表，不重扫。
-        LoaderCore::LoadPluginsOf(LoaderCore::PluginCategory::GameCore, candidates);
-    } else {
-        Logger::Error("InitializeGameCorePhase failed; GameCore plugins not loaded");
+    {
+        // Batch all Stage B GameCore hooks (ScriptBridge + GameCore plugins) into one MH_ApplyQueued().
+        HookEngine::HookBatchScope stageBBatch;
+        if (LoaderCore::InitializeGameCorePhase()) {
+            // 用上面那份候选列表，不重扫。
+            LoaderCore::LoadPluginsOf(LoaderCore::PluginCategory::GameCore, candidates);
+        } else {
+            Logger::Error("InitializeGameCorePhase failed; GameCore plugins not loaded");
+        }
     }
+    PristineImage::Reset(kHookImageGameCoreXP2);
     return result;
 }
 
@@ -435,13 +441,13 @@ bool LoaderHooks::InstallAll() {
         g_engineModuleSlot = nullptr;
         return rollback("GameCore module slot unavailable");
     }
-    if ((st = MH_CreateHook((LPVOID)loadDllAddr, &LoadDllDetour, (LPVOID*)&g_origLoadDLL))
+    if ((st = MH_CreateHook((LPVOID)loadDllAddr, reinterpret_cast<LPVOID>(&LoadDllDetour), (LPVOID*)&g_origLoadDLL))
             != MH_OK) {
         Logger::Error("LoadDLL MH_CreateHook failed: %s", MH_StatusToString(st));
         return rollback("LoadDLL create failed");
     }
     createdHooks.push_back((LPVOID)loadDllAddr);
-    if ((st = MH_CreateHook((LPVOID)unloadDllAddr, &UnloadDllDetour,
+    if ((st = MH_CreateHook((LPVOID)unloadDllAddr, reinterpret_cast<LPVOID>(&UnloadDllDetour),
             (LPVOID*)&g_origUnloadDLL)) != MH_OK) {
         return rollback("UnloadDLL create failed");
     }

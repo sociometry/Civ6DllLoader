@@ -1,12 +1,12 @@
-/* lzma_selftest.c — 用 runtime 同款解码器（third_party/lzma/LzmaDec.c）与同款压缩信封
+/* lzma_selftest.c — 用 runtime 同款解码器（third-party/lzma/LzmaDec.c）与同款压缩信封
  * 解开一个 .xp，写回原始 bin，用来独立验证"资源 → 信封 → LZMA1 → 容器"这条链路。
  *
  * 信封: "C6XC" + u32 algo + u32 originalSize + payload
  *   algo 1 = LZMA1：payload = .lzma 头（5B props + 8B size，size 常为 0xFF.. 未知）+ LZMA1 流
  *
  * build (x64 Native Tools 提示符，或 vcvars64 之后):
- *   cl /nologo /O2 /W3 lzma_selftest.c ..\third_party\lzma\LzmaDec.c ^
- *      /I..\third_party\lzma /Fe:lzma_selftest.exe
+ *   cl /nologo /O2 /W3 lzma_selftest.c ..\third-party\lzma\LzmaDec.c ^
+ *      /I..\third-party\lzma /Fe:lzma_selftest.exe
  * run:
  *   lzma_selftest.exe <in.xp> <out.bin>
  */
@@ -14,7 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../third_party/lzma/LzmaDec.h"
+#include "../third-party/lzma/LzmaDec.h"
 
 static void* SzAlloc(void* p, size_t size) { (void)p; return malloc(size); }
 static void SzFree(void* p, void* address) { (void)p; free(address); }

@@ -2,7 +2,7 @@
 
 #include "PristineImage.h"
 
-#include <Windows.h>
+#include <windows.h>
 #include <algorithm>
 #include <cstring>
 #include <mutex>
@@ -205,6 +205,20 @@ bool GetSectionByRva(HookImageId image, uintptr_t sectionRva, size_t needBytes,
             Logger::Warn("PristineImage: section rva=0x%llX differs between file and memory "
                 "(image=%u); memory scan only",
                 static_cast<unsigned long long>(sectionRva), static_cast<unsigned>(image));
+            if (sectionRva == 0x1000) {
+                bool anyPopulated = false;
+                for (size_t i = 0; i < view->sectionBytes.size(); ++i) {
+                    if (!view->sectionBytes[i].empty()) {
+                        anyPopulated = true;
+                        break;
+                    }
+                }
+                if (!anyPopulated && !view->file.empty()) {
+                    std::vector<uint8_t>().swap(view->file);
+                    view->fileDropped = true;
+                    view->usable = false;
+                }
+            }
         }
     }
 

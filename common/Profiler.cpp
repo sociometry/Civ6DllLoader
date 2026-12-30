@@ -2,7 +2,7 @@
 #include "Profiler.h"
 #include "Logger.h"
 
-#include <Windows.h>
+#include <windows.h>
 #include <atomic>
 #include <cstring>
 #include <mutex>

@@ -14,7 +14,7 @@
 //
 // 构建（见 tools/README.md）：
 //   cl /O2 /EHsc /std:c++17 /utf-8 /I DllLoaderRuntime hash_selfcheck.cpp ^
-//      ../DllLoaderRuntime/NormHash.cpp ../third_party/hde/hde64.c
+//      ../DllLoaderRuntime/NormHash.cpp ../third-party/hde/hde64.c
 
 #include <cstdint>
 #include <cstdio>

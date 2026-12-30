@@ -7,7 +7,7 @@
 // 改一处必须同步另一处。两边路径不共享是有意的：两个仓库要能各自签出编译。
 // ---------------------------------------------------------------------------
 
-#include <Windows.h>
+#include <windows.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>

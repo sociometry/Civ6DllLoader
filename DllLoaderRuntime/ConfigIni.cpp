@@ -4,7 +4,7 @@
 #include "../common/Logger.h"
 #include "../common/ModScan.h"   // GetModuleDirectory
 
-#include <Windows.h>
+#include <windows.h>
 #include <string>
 #include <vector>
 

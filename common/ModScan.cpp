@@ -4,6 +4,7 @@
 #include "LoaderProtocol.h"
 #include "Logger.h"
 #include "PluginVersion.h"
+#include "ProtonCompat.h"
 
 #include <algorithm>
 #include <fstream>
@@ -107,11 +108,16 @@ std::wstring ReadRegistryString(HKEY root, const wchar_t* subKey, const wchar_t*
 }
 
 std::wstring FindSteamInstallPath() {
-    std::wstring path = ReadRegistryString(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath");
+    // Under Proton, Steam sets STEAM_COMPAT_CLIENT_INSTALL_PATH to the real Linux Steam root
+    // (converted to a Wine Z:\... path), while the prefix registry often points to an empty stub.
+    std::wstring path = ProtonCompat::GetSteamCompatClientInstallPath();
     if (!path.empty()) return path;
+    path = ReadRegistryString(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath");
+    if (!path.empty()) return ProtonCompat::LinuxPathToWinePath(path);
     path = ReadRegistryString(HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Valve\\Steam", L"InstallPath");
-    if (!path.empty()) return path;
-    return ReadRegistryString(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Valve\\Steam", L"InstallPath");
+    if (!path.empty()) return ProtonCompat::LinuxPathToWinePath(path);
+    return ProtonCompat::LinuxPathToWinePath(
+        ReadRegistryString(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Valve\\Steam", L"InstallPath"));
 }
 
 // <libraryRoot> 下的 Workshop 内容根（不存在或不是目录则返回空）。
@@ -146,7 +152,7 @@ void CollectLibraryRootsFromVdf(const std::wstring& steamPath, std::vector<std::
         }
         pos = end + 1;
         if (value.empty()) continue;
-        const std::wstring wide = NarrowToWide(value);
+        const std::wstring wide = ProtonCompat::LinuxPathToWinePath(NarrowToWide(value));
         if (!wide.empty()) AddUnique(out, wide);
     }
 }

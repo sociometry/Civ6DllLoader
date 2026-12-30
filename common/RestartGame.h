@@ -1,7 +1,8 @@
 #pragma once
-#include <Windows.h>
+#include <windows.h>
 #include <shellapi.h>
 #include <string>
+#include "ProtonCompat.h"
 
 // 共享的重启助手：拉起当前游戏 exe 并退出本进程。
 // 头文件内联实现，两个工程（Shell / Loader）通过各自的 common include 路径直接包含，无需改动 vcxproj。
@@ -29,6 +30,24 @@ inline bool LaunchAndExit() {
     const DWORD n = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
     if (n == 0 || n >= MAX_PATH) {
         return false;
+    }
+
+    if (ProtonCompat::IsWine()) {
+        // Under Proton/Wine, CreateProcessW preserves the Proton environment (SteamAppId,
+        // WINEDLLOVERRIDES, pressure-vessel context) more reliably than ShellExecuteW.
+        const wchar_t* rawCmd = GetCommandLineW();
+        std::wstring cmdLine = rawCmd ? std::wstring(rawCmd) : (std::wstring(L"\"") + exePath + L"\"");
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (!CreateProcessW(exePath, cmdLine.data(), nullptr, nullptr, FALSE, 0,
+                nullptr, nullptr, &si, &pi)) {
+            return false;
+        }
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        TerminateProcess(GetCurrentProcess(), 0);
+        return true;
     }
 
     // ShellExecuteW("open") 只是"以 shell 的 open 动作执行这个 exe"，对 .exe 而言与

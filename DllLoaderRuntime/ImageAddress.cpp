@@ -2,7 +2,7 @@
 
 #include "ImageAddress.h"
 
-#include <Windows.h>
+#include <windows.h>
 
 #include <cwchar>
 #include <mutex>

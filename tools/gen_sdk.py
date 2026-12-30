@@ -28,12 +28,33 @@ gen_header 七个脚本合并为一个带子命令的 CLI，共享同一套核�
 （见 AGENTS.md）。签名（demangled）才是权威。
 """
 from __future__ import annotations
-import argparse, collections, glob, json, os, re, subprocess, sys
+import argparse, collections, glob, json, os, re, shutil, subprocess, sys
 
 TOOLS = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(TOOLS)
 MAP = os.environ.get("CIV6_MAP", r"E:\IDA\Win64old\GameCore_XP2_FinalRelease.map")
-DEMUMBLE = os.path.join(TOOLS, "demumble.exe")
-R2S = os.path.join(TOOLS, "rva_to_symbol.exe")
+
+
+def _find_demangler():
+    env_p = os.environ.get("CIV6_DEMUMBLE")
+    if env_p:
+        return env_p
+    for cand in ("demumble", "llvm-undname", "undname"):
+        found = shutil.which(cand)
+        if found:
+            return found
+    return "llvm-undname"
+
+
+def _find_rva_to_symbol():
+    env_p = os.environ.get("CIV6_RVA_TO_SYMBOL")
+    if env_p and os.path.isfile(env_p):
+        return env_p
+    return os.path.join(TOOLS, "rva_to_symbol.py")
+
+
+DEMUMBLE = _find_demangler()
+R2S = _find_rva_to_symbol()
 IDX = os.path.join(os.environ.get("TEMP", "/tmp"), "idx.json")
 SDK_INCLUDE = os.environ.get("CIV6_SDK_INCLUDE", r"E:\WorkSpace\Civ6\Civ6DllMods\include")
 CALLING = ("__cdecl", "__thiscall", "__fastcall", "__stdcall", "__vectorcall")
@@ -63,8 +84,22 @@ def parse_map(path):
 def demangle_batch(syms):
     if not syms:
         return []
-    p = subprocess.run([DEMUMBLE], input="\n".join(syms), capture_output=True,
+    p = subprocess.run([DEMUMBLE], input="\n".join(syms) + "\n", capture_output=True,
                        text=True, encoding="utf-8", errors="replace")
+    if "llvm-undname" in os.path.basename(DEMUMBLE).lower():
+        lines = p.stdout.splitlines()
+        out = []
+        i = 0
+        for s in syms:
+            while i < len(lines) and lines[i] != s:
+                i += 1
+            if i + 1 < len(lines) and not lines[i + 1].startswith("error:"):
+                out.append(lines[i + 1])
+                i += 2
+            else:
+                out.append(s)
+                i += 1
+        return out
     return p.stdout.splitlines()
 
 def owner_of(dem):

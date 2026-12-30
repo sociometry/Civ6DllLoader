@@ -1,8 +1,9 @@
 #include "pch.h"
 #include "Civ6DLLHookLoaderAPI.h"
 
-#include <Windows.h>
+#include <windows.h>
 #include <cstdint>
+#include <cstring>
 
 #include "Civ6MessageBus.h"
 #include "HookEngine.h"
