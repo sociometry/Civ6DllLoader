@@ -1,4 +1,4 @@
-# third_party/lzma —— LZMA SDK 解码器（LzmaDec）
+# third-party/lzma —— LZMA SDK 解码器（LzmaDec）
 
 ## 来源与许可
 

@@ -1699,14 +1699,14 @@ Both projects are x64, C++20 (`/std:c++20`), `/utf-8`. Key preprocessor macros:
   (paired interfaces such as `LocCreate`/`LocDestroy` are designed under this constraint);
 - the Debug configuration has pre-existing `LNK4075` / `LNK4098` warnings; that is normal.
 
-### 8.2 third_party and link dependencies
+### 8.2 third-party and link dependencies
 
 | Component | Use | Files actually compiled in |
 |---|---|---|
-| `third_party/asmjit_src` (+ `asmjit_build` / `asmjit_build_dbg`) | generate site stubs (the only use; **not** used anywhere else) | referenced via include path; links the prebuilt `libAsmJit.x64.lib` / `libAsmJit.x64.debug.lib` |
-| `third_party/hde` | MinHook's length disassembler | `hde64.c` (`NormHash.cpp` also uses it directly) |
-| `third_party/lzma` (LzmaDec) | decode the sidecar's `C6XC` LZMA1 stream | `LzmaDec.c` + `LzmaDec.h` |
-| `third_party/sqlite` | runtime-side reading of `Mods.sqlite` (enabled mod filtering) | `sqlite3.c` + `sqlite3.h` |
+| `third-party/asmjit_src` (+ `asmjit_build` / `asmjit_build_dbg`) | generate site stubs (the only use; **not** used anywhere else) | referenced via include path; links the prebuilt `libAsmJit.x64.lib` / `libAsmJit.x64.debug.lib` |
+| `third-party/hde` | MinHook's length disassembler | `hde64.c` (`NormHash.cpp` also uses it directly) |
+| `third-party/lzma` (LzmaDec) | decode the sidecar's `C6XC` LZMA1 stream | `LzmaDec.c` + `LzmaDec.h` |
+| `third-party/sqlite` | runtime-side reading of `Mods.sqlite` (enabled mod filtering) | `sqlite3.c` + `sqlite3.h` |
 | prebuilt MinHook | the actual hooking implementation for sites and exe-domain hooks | `DllLoader/resources/libMinHook.x64.lib` (**the repo contains only headers + the lib, no `hook.c`**) |
 
 > Note: MinHook's behavior (`MH_EnableHook`'s thread-freeze semantics, trampoline construction, "do not touch target memory when already disabled")

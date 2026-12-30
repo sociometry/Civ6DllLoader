@@ -432,7 +432,7 @@ lua 那族 `long`/`long long`）。
 mkdir _tmp
 cmd /c E:/VisualStudio/Products/VC/Auxiliary/Build/vcvarsall.bat x64 \& \
   cl /nologo /O2 /EHsc /std:c++17 /utf-8 /Fe:_tmp/buildcalc.exe tools/buildcalc.cpp \
-  DllLoaderRuntime/NormHash.cpp third_party/hde/hde64.c third_party/lzma/LzmaDec.c /link /SUBSYSTEM:CONSOLE
+  DllLoaderRuntime/NormHash.cpp third-party/hde/hde64.c third-party/lzma/LzmaDec.c /link /SUBSYSTEM:CONSOLE
 
 # DX11 / DX12 / GameCore 三个模块（imageId: 1 / 2 / 5）
 # 容器用 DllLoaderRuntime/Civ6DllLoader.symdb.bin.xp（container.py build 产出）

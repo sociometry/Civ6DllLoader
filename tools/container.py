@@ -72,7 +72,7 @@ symdb JSON 由 tools/gen_symdb_json.py 生成，本脚本不产生 JSON。
     payload = .lzma 头（13B: 5B props + 8B 原始大小）+ LZMA1 流
 
   运行时 DllLoaderRuntime/SymbolMatch.cpp 的 DecompressSidecar 用
-  third_party/lzma/LzmaDec 解同一条流；裸 blob（以 "C6SD" 开头）不需要信封。
+  third-party/lzma/LzmaDec 解同一条流；裸 blob（以 "C6SD" 开头）不需要信封。
   LZMA1 参数必须与 runtime 一致：props 随 .lzma 头一起写，解码端直接读头。
     preset = 9 | PRESET_EXTREME, dict = 16MB, lc=3, lp=0, pb=2
   （dict 16MB 是 44MB 容器的拐点；再大只省 0.5%。）

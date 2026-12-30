@@ -16,13 +16,13 @@ option(CIV6_BUILD_TOOLS "Build native host CLI tools (buildcalc, hash_selfcheck,
 # ---------------- Shared portable third-party libraries ----------------
 
 # HDE64 disassembler (shared by MinHook, NormHash, buildcalc, hash_selfcheck)
-add_library(hde64 STATIC third_party/hde/hde64.c)
-target_include_directories(hde64 PUBLIC third_party/hde)
+add_library(hde64 STATIC third-party/hde/hde64.c)
+target_include_directories(hde64 PUBLIC third-party/hde)
 target_compile_options(hde64 PRIVATE -O3 -DNDEBUG -w)
 
 # LZMA decoder (shared by Civ6DllLoaderRuntime, buildcalc matchmode, lzma_selftest)
-add_library(lzma_dec STATIC third_party/lzma/LzmaDec.c)
-target_include_directories(lzma_dec PUBLIC third_party/lzma)
+add_library(lzma_dec STATIC third-party/lzma/LzmaDec.c)
+target_include_directories(lzma_dec PUBLIC third-party/lzma)
 target_compile_options(lzma_dec PRIVATE -O3 -DNDEBUG -w)
 
 if(CIV6_BUILD_LOADER)
@@ -70,27 +70,27 @@ set(CIV6_LINK_FLAGS
 # ---------------- Third-party static libraries ----------------
 
 # 1. AsmJit (x86_64 only, static)
-file(GLOB ASMJIT_CORE_SRCS "third_party/asmjit_src/asmjit/core/*.cpp")
-file(GLOB ASMJIT_SUPPORT_SRCS "third_party/asmjit_src/asmjit/support/*.cpp")
-file(GLOB ASMJIT_X86_SRCS "third_party/asmjit_src/asmjit/x86/*.cpp")
+file(GLOB ASMJIT_CORE_SRCS "third-party/asmjit_src/asmjit/core/*.cpp")
+file(GLOB ASMJIT_SUPPORT_SRCS "third-party/asmjit_src/asmjit/support/*.cpp")
+file(GLOB ASMJIT_X86_SRCS "third-party/asmjit_src/asmjit/x86/*.cpp")
 add_library(asmjit STATIC ${ASMJIT_CORE_SRCS} ${ASMJIT_SUPPORT_SRCS} ${ASMJIT_X86_SRCS})
-target_include_directories(asmjit PUBLIC third_party/asmjit_src)
+target_include_directories(asmjit PUBLIC third-party/asmjit_src)
 target_compile_definitions(asmjit PUBLIC ASMJIT_STATIC ASMJIT_NO_AARCH64)
 target_compile_options(asmjit PRIVATE -O3 -msse4.2 -mpopcnt -mbmi -mbmi2 -mlzcnt -DNDEBUG -DWIN32_LEAN_AND_MEAN -Wno-everything)
 
 # 2. HDE64 + MinHook (built from C source for MinGW/Clang)
 add_library(minhook STATIC
-    third_party/minhook/buffer.c
-    third_party/minhook/trampoline.c
-    third_party/minhook/hook.c
+    third-party/minhook/buffer.c
+    third-party/minhook/trampoline.c
+    third-party/minhook/hook.c
 )
-target_include_directories(minhook PUBLIC DllLoaderRuntime third_party/hde third_party/minhook)
+target_include_directories(minhook PUBLIC DllLoaderRuntime third-party/hde third-party/minhook)
 target_link_libraries(minhook PUBLIC hde64)
 target_compile_options(minhook PRIVATE -O3 -msse4.2 -mpopcnt -mbmi -mbmi2 -mlzcnt -DNDEBUG -DWIN32_LEAN_AND_MEAN -Wno-everything)
 
 # 3. SQLite3 (amalgamation)
-add_library(sqlite3_bundled STATIC third_party/sqlite/sqlite3.c)
-target_include_directories(sqlite3_bundled PUBLIC third_party/sqlite)
+add_library(sqlite3_bundled STATIC third-party/sqlite/sqlite3.c)
+target_include_directories(sqlite3_bundled PUBLIC third-party/sqlite)
 target_compile_options(sqlite3_bundled PRIVATE -O3 -msse4.2 -mpopcnt -mbmi -mbmi2 -mlzcnt -DNDEBUG -DWIN32_LEAN_AND_MEAN -DSQLITE_OMIT_SEH -Wno-everything)
 
 # ---------------- Sidecar.rc compiled via windres ----------------
@@ -170,10 +170,10 @@ set_target_properties(Civ6DllLoaderRuntime PROPERTIES
 target_include_directories(Civ6DllLoaderRuntime PRIVATE
     DllLoaderRuntime
     common
-    third_party/asmjit_src
-    third_party/hde
-    third_party/lzma
-    third_party/sqlite
+    third-party/asmjit_src
+    third-party/hde
+    third-party/lzma
+    third-party/sqlite
 )
 target_compile_definitions(Civ6DllLoaderRuntime PRIVATE
     CIV6_HOOKAPI_BUILD_IMPL
@@ -231,7 +231,7 @@ set_target_properties(Civ6DllLoaderShell PROPERTIES
 target_include_directories(Civ6DllLoaderShell PRIVATE
     DllLoader
     common
-    third_party/sqlite
+    third-party/sqlite
 )
 target_compile_options(Civ6DllLoaderShell PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:${CIV6_COMMON_FLAGS}>
@@ -304,8 +304,8 @@ if(CIV6_BUILD_TOOLS)
     )
     target_include_directories(buildcalc PRIVATE
         DllLoaderRuntime
-        third_party/hde
-        third_party/lzma
+        third-party/hde
+        third-party/lzma
     )
     target_compile_options(buildcalc PRIVATE ${CIV6_TOOL_CXX_FLAGS})
     target_link_options(buildcalc PRIVATE ${CIV6_TOOL_LINK_FLAGS})
@@ -319,18 +319,18 @@ if(CIV6_BUILD_TOOLS)
     )
     target_include_directories(hash_selfcheck PRIVATE
         DllLoaderRuntime
-        third_party/hde
+        third-party/hde
     )
     target_compile_options(hash_selfcheck PRIVATE ${CIV6_TOOL_CXX_FLAGS})
     target_link_options(hash_selfcheck PRIVATE ${CIV6_TOOL_LINK_FLAGS})
     target_link_libraries(hash_selfcheck PRIVATE hde64)
     set_target_properties(hash_selfcheck PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CIV6_TOOLS_OUT_DIR}")
 
-    # lzma_selftest (verifies C6XC + LZMA1 envelope decoding via third_party/lzma)
+    # lzma_selftest (verifies C6XC + LZMA1 envelope decoding via third-party/lzma)
     add_executable(lzma_selftest
         tools/lzma_selftest.c
     )
-    target_include_directories(lzma_selftest PRIVATE third_party/lzma)
+    target_include_directories(lzma_selftest PRIVATE third-party/lzma)
     target_compile_options(lzma_selftest PRIVATE ${CIV6_TOOL_C_FLAGS})
     target_link_options(lzma_selftest PRIVATE ${CIV6_TOOL_LINK_FLAGS})
     target_link_libraries(lzma_selftest PRIVATE lzma_dec)

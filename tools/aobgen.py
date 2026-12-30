@@ -272,7 +272,7 @@ class Decoder:
         return out
 
 
-# ---- HDE64（纯 Python 移植，逐语句对照 third_party/hde/hde64.c）----
+# ---- HDE64（纯 Python 移植，逐语句对照 third-party/hde/hde64.c）----
 # 表与 C 版同一份数据（529 字节，zlib+base64 内嵌），保证掩码与 buildcalc 完全一致。
 _HDE_TABLE_B64 = (
     'eNpVjr1rVEEUxc/M7L79AJe3CknKlAGbgH9ARl0EQYhokWJShBBSRJBAYAMiPBFMI8KyVSohxVgkQU1UEBV2stl8IAsWIkKqLUKEFSQ2YuX1vEeE9XeZy73n3nMZv+7f+nWf5izCGZuhG9bIlvfPQvh61AvHod/v9VYPf/z0n71f6z8NoR1OTFJNVKImlNp43JhzKU3n6o1m0w2wsNRwt0haL99ffuTcorv3ol4fWFlRRuXMF0ZXfTCnxuRwk8goUaSjYxFRMFUxnf1DHUO6lEEUrSKhHVe1ocQ1inwsJCbcBR0kQg5aENq0GPPRokyBJLiUXaKnlblRyC4Mkumtf11CwZLL19N844o9Y7J2m7k2dXXaztj/mJu/e8fahWuc8rmatemdiKgo0lGECOUyFV0oRPoc5Uo+rzWQI3m2HFWAImKMYBRjGMcD9VCt4NenPxMbeIktvMK73+8RsIOD1qzgiaAj2BP+/LuSyvkiLpQwVMRwCRdLeC6FbcFrwRvBrsKBtL4VcarxF5L3rMs='

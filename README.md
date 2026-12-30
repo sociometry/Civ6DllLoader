@@ -73,7 +73,7 @@
 common/              HookAPI、ModScan、LoaderProtocol
 DllLoader/           薄壳（GameCore_XP2_Shell_FinalRelease.dll）
 DllLoaderRuntime/    runtime + HookAPI 实现
-third_party/sqlite/  「启用 Mod」过滤用的内置 SQLite（在 runtime 侧；薄壳只是
+third-party/sqlite/  「启用 Mod」过滤用的内置 SQLite（在 runtime 侧；薄壳只是
                      通过 ModScan 链接同一份 TU）
 tools/               符号库打包与维护脚本
 DllLoader.sln        只含薄壳 + runtime 两个工程

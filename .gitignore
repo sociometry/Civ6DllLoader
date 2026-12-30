@@ -29,16 +29,16 @@ example1.log
 dist/
 AUDIT_REPORT.md
 
-# third_party：保留 sqlite、hde、lzma、minhook；asmjit_src 仅保留 asmjit 子目录，其余不纳入版本管理
-third_party/*
-!third_party/sqlite/
-!third_party/hde/
-!third_party/lzma/
-!third_party/minhook/
-!third_party/asmjit_src/
-third_party/asmjit_src/*
-!third_party/asmjit_src/asmjit/
-!third_party/asmjit_src/asmjit/x86/
+# third-party：保留 sqlite、hde、lzma、minhook；asmjit_src 仅保留 asmjit 子目录，其余不纳入版本管理
+third-party/*
+!third-party/sqlite/
+!third-party/hde/
+!third-party/lzma/
+!third-party/minhook/
+!third-party/asmjit_src/
+third-party/asmjit_src/*
+!third-party/asmjit_src/asmjit/
+!third-party/asmjit_src/asmjit/x86/
 
 # CMake out-of-tree/in-tree build
 build/

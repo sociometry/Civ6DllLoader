@@ -22,7 +22,7 @@
 #include <vector>
 #include <algorithm>
 
-#include "../third_party/hde/hde64.h"
+#include "../third-party/hde/hde64.h"
 
 namespace {
 

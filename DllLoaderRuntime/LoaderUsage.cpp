@@ -4,7 +4,7 @@
 #include "Logger.h"
 
 #include "../common/LoaderProtocol.h"
-#include "../third_party/sqlite/sqlite3.h"
+#include "../third-party/sqlite/sqlite3.h"
 
 #include <algorithm>
 #include <filesystem>

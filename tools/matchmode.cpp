@@ -7,7 +7,7 @@
 
 #include <cstdint>
 #include <cstdio>
-#include "../third_party/hde/hde64.h"
+#include "../third-party/hde/hde64.h"
 #include <cstring>
 #include <cctype>
 #include <vector>
@@ -17,7 +17,7 @@
 #include <unordered_set>
 #include <string>
 #include "../DllLoaderRuntime/NormHash.h"
-#include "../third_party/lzma/LzmaDec.h"
+#include "../third-party/lzma/LzmaDec.h"
 
 namespace matchmode {
 

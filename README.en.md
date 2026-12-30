@@ -45,7 +45,7 @@ For the full mechanism see [docs/ARCHITECTURE.en.md](docs/ARCHITECTURE.en.md).
 common/              HookAPI, ModScan, LoaderProtocol
 DllLoader/           Thin shell (GameCore_XP2_Shell_FinalRelease.dll)
 DllLoaderRuntime/    Runtime + HookAPI implementation
-third_party/sqlite/  Bundled SQLite for the enabled-mod filter (runtime; the shell
+third-party/sqlite/  Bundled SQLite for the enabled-mod filter (runtime; the shell
                      just links the same TU via ModScan)
 tools/               Symbol DB packing and maintained aliases
 DllLoader.sln        Shell + Runtime projects only

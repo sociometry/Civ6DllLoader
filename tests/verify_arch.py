@@ -160,7 +160,7 @@ def check_step2_veh_jit_popups() -> None:
 
 
 def check_step3_minhook_batching() -> None:
-    mh_obj = BUILD_LOADER / "CMakeFiles/minhook.dir/third_party/minhook/hook.c.obj"
+    mh_obj = BUILD_LOADER / "CMakeFiles/minhook.dir/third-party/minhook/hook.c.obj"
     assert mh_obj.is_file(), f"Missing {mh_obj}"
     mh_syms = run_readobj(["--symbols"], mh_obj)
     for sym in ("MH_SetSkipThreadFreeze", "MH_GetSkipThreadFreeze"):

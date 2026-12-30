@@ -395,7 +395,7 @@ python tools/aobgen.py check --exe 旧.exe --cross 新.exe --aob "48 8D 0D ?? ??
 （优先 `lea`，`--no-lea` 可关），disp32 通配、运行时由命中处的 disp32 现算地址；
 唯一性不足时用 `--prepend` 向前补指令，**不要用 `--index`**（版本重排后必然指错）。
 
-**掩码走内嵌 HDE64（单文件运行）。** `aobgen.py` 已内联 HDE64（`third_party/hde/hde64.c` 的
+**掩码走内嵌 HDE64（单文件运行）。** `aobgen.py` 已内联 HDE64（`third-party/hde/hde64.c` 的
 逐语句 Python 移植 + 同一份 529 字节表），不再调用 `buildcalc.exe`、也不再需要 capstone。
 会把 disp32 误报成 `disp_size=2`（例：`66 89 84 2b d8 31 2f 02`），于是 36MB 级绝对地址
 被当必配字节保留，AOB 换版本即失效。内嵌移植与 `buildcalc.exe aob` 逐函数对拍过 3,000 个函数，掩码完全一致。

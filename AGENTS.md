@@ -129,7 +129,7 @@ sidecar 容器的函数指纹充当 AOB（那是从函数头取到 64 字节上�
 
 ### 掩码走内嵌 HDE64（capstone 有已知 bug，已不再使用）
 
-`aobgen.py` 已内联 HDE64（`third_party/hde/hde64.c` 的逐语句 Python 移植 + 同一份表），单文件即可运行，不再依赖 `buildcalc.exe` 或 capstone。
+`aobgen.py` 已内联 HDE64（`third-party/hde/hde64.c` 的逐语句 Python 移植 + 同一份表），单文件即可运行，不再依赖 `buildcalc.exe` 或 capstone。
 而 **capstone 在带 `66` 操作数前缀的指令上会把 disp32 误报成 `disp_size=2`**
 （例：`66 89 84 2b d8 31 2f 02` → `mov word ptr [rbx+rbp+0x22f31d8], ax`），
 于是 36MB 级的绝对地址被当成必配字节保留，AOB 换个版本就失效。

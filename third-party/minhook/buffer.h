@@ -1,6 +1,6 @@
 /*
  * Self-contained x64 MinHook memory buffer allocator (within +/-1 GiB of target).
- * Compatible with DllLoaderRuntime/MinHook.h and third_party/hde/hde64.c.
+ * Compatible with DllLoaderRuntime/MinHook.h and third-party/hde/hde64.c.
  */
 #pragma once
 #include <windows.h>

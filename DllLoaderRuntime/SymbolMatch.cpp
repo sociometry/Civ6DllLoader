@@ -47,8 +47,8 @@
 #include "NormHash.h"
 #include "MatchSplash.h"
 #include "../common/Logger.h"
-#include "../third_party/lzma/LzmaDec.h"
-#include "../third_party/hde/hde64.h"
+#include "../third-party/lzma/LzmaDec.h"
+#include "../third-party/hde/hde64.h"
 
 #include <tlhelp32.h>
 
@@ -140,7 +140,7 @@ constexpr wchar_t kSidecarFileName[] = L"Civ6DllLoader.symdb.bin";
 // ---- 压缩信封（RCDATA 102 / 旁路 .xp；裸 bin 以 "C6SD" 开头，不走这里）----
 //
 // 信封: "C6XC" + u32 algo + u32 originalSize + payload
-//   algo 1 = LZMA1（唯一算法；LzmaDec，third_party/lzma；payload = .lzma 头 13B + LZMA1 流）
+//   algo 1 = LZMA1（唯一算法；LzmaDec，third-party/lzma；payload = .lzma 头 13B + LZMA1 流）
 constexpr char kCompressedMagic[4] = { 'C', '6', 'X', 'C' };
 constexpr uint32_t kCompressAlgoLzma = 1;         // LZMA1（自带解码器）
 constexpr size_t kLzmaHeaderSize = 13;            // .lzma: 5B props(lc/lp/pb + dictSize) + 8B 原始大小
@@ -460,7 +460,7 @@ bool ReadWholeFile(const wchar_t* path, std::vector<uint8_t>& out) {
     return ok;
 }
 
-// LZMA1 解码（third_party/lzma）。payload = .lzma 头（5B props + 8B 原始大小）+ LZMA1 流；
+// LZMA1 解码（third-party/lzma）。payload = .lzma 头（5B props + 8B 原始大小）+ LZMA1 流；
 // LzmaDecode 把 dest 直接当字典用（dicSize 必须 <= destLen），一次解完，无需额外窗口内存。
 bool LzmaDecodeRaw(const uint8_t* payload, size_t payloadLen, uint32_t origSize,
     std::vector<uint8_t>& out) {
